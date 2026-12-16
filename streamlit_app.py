@@ -1,4 +1,5 @@
 import os
+import secrets
 import bcrypt
 import streamlit as st
 from sqlalchemy import create_engine, Column, Integer, String, Boolean, ForeignKey
@@ -8,10 +9,21 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# 1. Database Connection (Reads from Streamlit Secrets or local .env)
-DATABASE_URL = st.secrets.get("DATABASE_URL", os.getenv("DATABASE_URL", "sqlite:///./todo.db"))
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+# --- 1. Database Setup ---
+def get_database_url() -> str:
+    try:
+        if "DATABASE_URL" in st.secrets:
+            url = st.secrets["DATABASE_URL"]
+        else:
+            url = os.getenv("DATABASE_URL", "sqlite:///./todo.db")
+    except Exception:
+        url = os.getenv("DATABASE_URL", "sqlite:///./todo.db")
+
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql://", 1)
+    return url
+
+DATABASE_URL = get_database_url()
 
 @st.cache_resource
 def get_engine():
@@ -27,12 +39,13 @@ engine = get_engine()
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
-# 2. Models (Compatible with your existing Supabase tables)
+# --- 2. Models ---
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, index=True)
     email = Column(String, unique=True, index=True, nullable=False)
     hashed_password = Column(String, nullable=False)
+    session_token = Column(String, unique=True, index=True, nullable=True)
     lists = relationship("TodoList", back_populates="owner", cascade="all, delete-orphan")
 
 class TodoList(Base):
@@ -53,124 +66,175 @@ class TodoItem(Base):
 
 Base.metadata.create_all(bind=engine)
 
-# 3. Password Helpers
+# --- 3. Security Helpers ---
 def hash_password(password: str) -> str:
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 def verify_password(password: str, hashed: str) -> bool:
     return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
 
-# 4. UI & App Logic
-st.set_page_config(page_title="ATF To-Do", page_icon="✅", layout="wide")
+def create_session(db, user: User) -> str:
+    token = secrets.token_urlsafe(32)
+    user.session_token = token
+    db.commit()
+    st.session_state["session_token"] = token
+    st.query_params["sid"] = token
+    return token
 
-if "user_id" not in st.session_state:
-    st.session_state.user_id = None
+def get_authenticated_user(db):
+    token = st.session_state.get("session_token") or st.query_params.get("sid")
+    if not token:
+        return None
+    user = db.query(User).filter(User.session_token == token).first()
+    if user:
+        st.session_state["session_token"] = token
+        if st.query_params.get("sid") != token:
+            st.query_params["sid"] = token
+    return user
+
+def logout_user(db, user: User):
+    if user:
+        user.session_token = None
+        db.commit()
+    st.session_state.clear()
+    st.query_params.clear()
+
+# --- 4. Page Setup ---
+st.set_page_config(page_title="To-Do Lists", page_icon="✅", layout="wide")
 
 db = SessionLocal()
 
 try:
-    # --- Login / Signup View ---
-    if not st.session_state.user_id:
-        st.title("ATF To-Do")
-        tab_login, tab_signup = st.tabs(["Log In", "Sign Up"])
+    current_user = get_authenticated_user(db)
 
-        with tab_login:
-            with st.form("login_form"):
-                email = st.text_input("Email").strip().lower()
-                password = st.text_input("Password", type="password")
-                if st.form_submit_button("Log In", use_container_width=True):
-                    user = db.query(User).filter(User.email == email).first()
-                    if user and verify_password(password, user.hashed_password):
-                        st.session_state.user_id = user.id
-                        st.rerun()
-                    else:
-                        st.error("Invalid email or password.")
+    # ==========================================
+    # SIGNED-OUT VIEW: LOGIN & SIGN UP
+    # ==========================================
+    if not current_user:
+        _, center_col, _ = st.columns([1, 1.4, 1])
+        with center_col:
+            st.title("✅ To-Do App")
+            st.caption("Sign in or create an account to manage your lists across any device.")
 
-        with tab_signup:
-            with st.form("signup_form"):
-                new_email = st.text_input("Email").strip().lower()
-                new_password = st.text_input("Password", type="password")
-                if st.form_submit_button("Create Account", use_container_width=True):
-                    if not new_email or not new_password:
-                        st.error("Please enter both email and password.")
-                    elif db.query(User).filter(User.email == new_email).first():
-                        st.error("Email already registered.")
-                    else:
-                        user = User(email=new_email, hashed_password=hash_password(new_password))
-                        db.add(user)
-                        db.commit()
-                        db.refresh(user)
-                        st.session_state.user_id = user.id
-                        st.rerun()
+            tab_login, tab_signup = st.tabs(["Log In", "Sign Up"])
 
-    # --- Dashboard View ---
+            with tab_login:
+                with st.form("login_form"):
+                    email = st.text_input("Email or Username").strip().lower()
+                    password = st.text_input("Password", type="password")
+                    submitted = st.form_submit_button("Log In", type="primary", use_container_width=True)
+
+                    if submitted:
+                        if not email or not password:
+                            st.error("Please enter both your email/username and password.")
+                        else:
+                            user = db.query(User).filter(User.email == email).first()
+                            if not user or not verify_password(password, user.hashed_password):
+                                st.error("Invalid credentials. Check your email/username and password.")
+                            else:
+                                create_session(db, user)
+                                st.rerun()
+
+            with tab_signup:
+                with st.form("signup_form"):
+                    new_email = st.text_input("Email or Username").strip().lower()
+                    new_password = st.text_input("Password (min 6 characters)", type="password")
+                    confirm_password = st.text_input("Confirm Password", type="password")
+                    created = st.form_submit_button("Create Account", type="primary", use_container_width=True)
+
+                    if created:
+                        if not new_email or not new_password or not confirm_password:
+                            st.error("All fields are required.")
+                        elif len(new_password) < 6:
+                            st.error("Password must be at least 6 characters long.")
+                        elif new_password != confirm_password:
+                            st.error("Passwords do not match.")
+                        elif db.query(User).filter(User.email == new_email).first():
+                            st.error("An account with that email/username already exists.")
+                        else:
+                            new_user = User(
+                                email=new_email,
+                                hashed_password=hash_password(new_password),
+                            )
+                            db.add(new_user)
+                            db.commit()
+                            db.refresh(new_user)
+                            create_session(db, new_user)
+                            st.rerun()
+
+    # ==========================================
+    # LOGGED-IN VIEW: LISTS & ITEMS DASHBOARD
+    # ==========================================
     else:
-        user = db.query(User).filter(User.id == st.session_state.user_id).first()
-        if not user:
-            st.session_state.user_id = None
-            st.rerun()
-
+        # Sidebar: User Info, Logout & Lists
         with st.sidebar:
-            st.write(f"Signed in as **{user.email}**")
+            st.markdown(f"👤 **{current_user.email}**")
             if st.button("Log Out", use_container_width=True):
-                st.session_state.user_id = None
+                logout_user(db, current_user)
                 st.rerun()
 
             st.divider()
             st.subheader("My Lists")
 
-            with st.form("new_list_form", clear_on_submit=True):
-                list_name = st.text_input("New list name", label_visibility="collapsed", placeholder="New list...")
-                if st.form_submit_button("Add List", use_container_width=True) and list_name.strip():
-                    new_lst = TodoList(name=list_name.strip(), user_id=user.id)
-                    db.add(new_lst)
-                    db.commit()
-                    st.rerun()
+            # Create a new list
+            with st.form("create_list_form", clear_on_submit=True):
+                new_list_name = st.text_input("New list name", placeholder="e.g. Groceries, Work", label_visibility="collapsed")
+                if st.form_submit_button("+ Create List", use_container_width=True):
+                    clean_name = new_list_name.strip()
+                    if not clean_name:
+                        st.warning("List name cannot be empty.")
+                    else:
+                        new_lst = TodoList(name=clean_name, user_id=current_user.id)
+                        db.add(new_lst)
+                        db.commit()
+                        db.refresh(new_lst)
+                        st.session_state["selected_list_id"] = new_lst.id
+                        st.session_state["confirm_delete_list"] = False
+                        st.session_state["renaming_list"] = False
+                        st.rerun()
 
-            lists = db.query(TodoList).filter(TodoList.user_id == user.id).all()
-            selected_list = None
-            if lists:
-                list_options = {lst.id: lst.name for lst in lists}
-                selected_id = st.radio(
+            # Fetch strictly this user's lists
+            user_lists = (
+                db.query(TodoList)
+                .filter(TodoList.user_id == current_user.id)
+                .order_by(TodoList.id.asc())
+                .all()
+            )
+
+            active_list = None
+            if user_lists:
+                valid_ids = [lst.id for lst in user_lists]
+                if st.session_state.get("selected_list_id") not in valid_ids:
+                    st.session_state["selected_list_id"] = valid_ids[0]
+
+                def format_list_label(lst_id: int) -> str:
+                    lst = next(l for l in user_lists if l.id == lst_id)
+                    open_items = sum(1 for item in lst.items if not item.is_done)
+                    return f"{lst.name}  ({open_items} open)"
+
+                chosen_id = st.radio(
                     "Select a list",
-                    options=list(list_options.keys()),
-                    format_func=lambda x: list_options[x],
+                    options=valid_ids,
+                    index=valid_ids.index(st.session_state["selected_list_id"]),
+                    format_func=format_list_label,
                     label_visibility="collapsed",
                 )
-                selected_list = next((l for l in lists if l.id == selected_id), None)
 
-        if not selected_list:
-            st.info("Create a list in the sidebar to get started.")
+                if chosen_id != st.session_state["selected_list_id"]:
+                    st.session_state["selected_list_id"] = chosen_id
+                    st.session_state["confirm_delete_list"] = False
+                    st.session_state["renaming_list"] = False
+                    st.session_state["editing_item_id"] = None
+                    st.rerun()
+
+                active_list = next((l for l in user_lists if l.id == chosen_id), None)
+
+        # Main Content Area
+        if not active_list:
+            st.info("👈 Create your first list in the sidebar to get started.")
         else:
-            col_title, col_del = st.columns([5, 1])
-            col_title.header(selected_list.name)
-            if col_del.button("Delete List", type="secondary"):
-                db.delete(selected_list)
-                db.commit()
-                st.rerun()
+            open_count = sum(1 for i in active_list.items if not i.is_done)
+            total_count = len(active_list.items)
 
-            with st.form("add_item_form", clear_on_submit=True):
-                c1, c2 = st.columns([5, 1])
-                item_text = c1.text_input("New task", label_visibility="collapsed", placeholder="Add a task...")
-                if c2.form_submit_button("Add Item", use_container_width=True) and item_text.strip():
-                    db.add(TodoItem(content=item_text.strip(), list_id=selected_list.id))
-                    db.commit()
-                    st.rerun()
-
-            items = sorted(selected_list.items, key=lambda i: (i.is_done, i.id))
-            for item in items:
-                c_chk, c_txt, c_rm = st.columns([0.5, 8, 1])
-                checked = c_chk.checkbox("Done", value=item.is_done, key=f"chk_{item.id}", label_visibility="collapsed")
-                if checked != item.is_done:
-                    item.is_done = checked
-                    db.commit()
-                    st.rerun()
-
-                c_txt.markdown(f"~~{item.content}~~" if item.is_done else item.content)
-
-                if c_rm.button("✕", key=f"del_{item.id}"):
-                    db.delete(item)
-                    db.commit()
-                    st.rerun()
-finally:
-    db.close()
+            # Header Row: List Title, Open Counter, Rename & Delete Controls
+            head_col, action_col = st.columns([3, 2])
