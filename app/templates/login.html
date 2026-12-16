@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>ATF To-Do — Sign In</title>
+  <script src="https://tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-gray-50 flex items-center justify-center p-4">
+  <div class="w-full max-w-sm bg-white rounded-xl border border-gray-200 p-6 shadow-sm">
+    <h1 class="text-xl font-bold text-gray-900 mb-4">ATF To-Do</h1>
+    {% if error %}
+      <div class="mb-4 rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700">{{ error }}</div>
+    {% endif %}
+    <form method="post" action="/login" class="space-y-4">
+      <div>
+        <label class="block text-sm font-medium text-gray-700">Email</label>
+        <input type="email" name="email" required class="mt-1 w-full rounded-lg border px-3 py-2 text-sm" />
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-gray-700">Password</label>
+        <input type="password" name="password" required class="mt-1 w-full rounded-lg border px-3 py-2 text-sm" />
+      </div>
+      <div class="flex gap-2">
+        <button type="submit" name="action" value="login" class="flex-1 rounded-lg bg-blue-600 py-2 text-sm font-medium text-white hover:bg-blue-700">Log In</button>
+        <button type="submit" name="action" value="signup" class="flex-1 rounded-lg border border-gray-300 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50">Sign Up</button>
+      </div>
+    </form>
+  </div>
+</body>
+</html>
