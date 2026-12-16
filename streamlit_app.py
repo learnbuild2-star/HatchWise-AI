@@ -1,37 +1,33 @@
 import os
-from pathlib import Path
-from typing import Optional
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, Form, Depends
-from fastapi.responses import HTMLResponse, RedirectResponse
-from fastapi.templating import Jinja2Templates
-from starlette.middleware.sessions import SessionMiddleware
+import bcrypt
+import streamlit as st
 from sqlalchemy import create_engine, Column, Integer, String, Boolean, ForeignKey
-from sqlalchemy.orm import sessionmaker, declarative_base, relationship, Session
+from sqlalchemy.orm import sessionmaker, declarative_base, relationship
 from sqlalchemy.pool import NullPool
-from passlib.context import CryptContext
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# 1. Database URL normalization
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:////tmp/todo.db")
+# 1. Database Connection (Reads from Streamlit Secrets or local .env)
+DATABASE_URL = st.secrets.get("DATABASE_URL", os.getenv("DATABASE_URL", "sqlite:///./todo.db"))
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-if DATABASE_URL.startswith("sqlite"):
-    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
-else:
-    engine = create_engine(
+@st.cache_resource
+def get_engine():
+    if DATABASE_URL.startswith("sqlite"):
+        return create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+    return create_engine(
         DATABASE_URL,
         poolclass=NullPool,
         connect_args={"sslmode": "require"},
     )
 
+engine = get_engine()
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
-# 2. Models
+# 2. Models (Compatible with your existing Supabase tables)
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, index=True)
@@ -55,142 +51,126 @@ class TodoItem(Base):
     list_id = Column(Integer, ForeignKey("lists.id"), nullable=False)
     todo_list = relationship("TodoList", back_populates="items")
 
-_tables_created = False
+Base.metadata.create_all(bind=engine)
 
-def ensure_tables():
-    global _tables_created
-    if not _tables_created:
-        Base.metadata.create_all(bind=engine)
-        _tables_created = True
+# 3. Password Helpers
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    ensure_tables()
-    yield
+def verify_password(password: str, hashed: str) -> bool:
+    return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
 
-# 3. App & Security setup
-app = FastAPI(lifespan=lifespan)
-app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "change-me-in-production"))
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+# 4. UI & App Logic
+st.set_page_config(page_title="ATF To-Do", page_icon="✅", layout="wide")
 
-BASE_DIR = Path(__file__).resolve().parent
-templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
+if "user_id" not in st.session_state:
+    st.session_state.user_id = None
 
-def get_db():
-    ensure_tables()
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+db = SessionLocal()
 
-def get_current_user(request: Request, db: Session) -> Optional[User]:
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return None
-    return db.query(User).filter(User.id == user_id).first()
+try:
+    # --- Login / Signup View ---
+    if not st.session_state.user_id:
+        st.title("ATF To-Do")
+        tab_login, tab_signup = st.tabs(["Log In", "Sign Up"])
 
-# --- Auth Routes ---
-@app.get("/login", response_class=HTMLResponse)
-def login_page(request: Request, error: Optional[str] = None):
-    return templates.TemplateResponse("login.html", {"request": request, "error": error})
+        with tab_login:
+            with st.form("login_form"):
+                email = st.text_input("Email").strip().lower()
+                password = st.text_input("Password", type="password")
+                if st.form_submit_button("Log In", use_container_width=True):
+                    user = db.query(User).filter(User.email == email).first()
+                    if user and verify_password(password, user.hashed_password):
+                        st.session_state.user_id = user.id
+                        st.rerun()
+                    else:
+                        st.error("Invalid email or password.")
 
-@app.post("/login")
-def login_submit(request: Request, email: str = Form(...), password: str = Form(...), action: str = Form(...), db: Session = Depends(get_db)):
-    email = email.strip().lower()
-    user = db.query(User).filter(User.email == email).first()
+        with tab_signup:
+            with st.form("signup_form"):
+                new_email = st.text_input("Email").strip().lower()
+                new_password = st.text_input("Password", type="password")
+                if st.form_submit_button("Create Account", use_container_width=True):
+                    if not new_email or not new_password:
+                        st.error("Please enter both email and password.")
+                    elif db.query(User).filter(User.email == new_email).first():
+                        st.error("Email already registered.")
+                    else:
+                        user = User(email=new_email, hashed_password=hash_password(new_password))
+                        db.add(user)
+                        db.commit()
+                        db.refresh(user)
+                        st.session_state.user_id = user.id
+                        st.rerun()
 
-    if action == "signup":
-        if user:
-            return RedirectResponse("/login?error=Email+already+registered", status_code=303)
-        new_user = User(email=email, hashed_password=pwd_context.hash(password))
-        db.add(new_user)
-        db.commit()
-        db.refresh(new_user)
-        request.session["user_id"] = new_user.id
-        return RedirectResponse("/", status_code=303)
+    # --- Dashboard View ---
+    else:
+        user = db.query(User).filter(User.id == st.session_state.user_id).first()
+        if not user:
+            st.session_state.user_id = None
+            st.rerun()
 
-    if not user or not pwd_context.verify(password, user.hashed_password):
-        return RedirectResponse("/login?error=Invalid+email+or+password", status_code=303)
+        with st.sidebar:
+            st.write(f"Signed in as **{user.email}**")
+            if st.button("Log Out", use_container_width=True):
+                st.session_state.user_id = None
+                st.rerun()
 
-    request.session["user_id"] = user.id
-    return RedirectResponse("/", status_code=303)
+            st.divider()
+            st.subheader("My Lists")
 
-@app.post("/logout")
-def logout(request: Request):
-    request.session.clear()
-    return RedirectResponse("/login", status_code=303)
+            with st.form("new_list_form", clear_on_submit=True):
+                list_name = st.text_input("New list name", label_visibility="collapsed", placeholder="New list...")
+                if st.form_submit_button("Add List", use_container_width=True) and list_name.strip():
+                    new_lst = TodoList(name=list_name.strip(), user_id=user.id)
+                    db.add(new_lst)
+                    db.commit()
+                    st.rerun()
 
-# --- Dashboard & CRUD Routes ---
-@app.get("/", response_class=HTMLResponse)
-def dashboard(request: Request, list_id: Optional[int] = None, db: Session = Depends(get_db)):
-    user = get_current_user(request, db)
-    if not user:
-        return RedirectResponse("/login", status_code=303)
+            lists = db.query(TodoList).filter(TodoList.user_id == user.id).all()
+            selected_list = None
+            if lists:
+                list_options = {lst.id: lst.name for lst in lists}
+                selected_id = st.radio(
+                    "Select a list",
+                    options=list(list_options.keys()),
+                    format_func=lambda x: list_options[x],
+                    label_visibility="collapsed",
+                )
+                selected_list = next((l for l in lists if l.id == selected_id), None)
 
-    lists = db.query(TodoList).filter(TodoList.user_id == user.id).all()
-    active_list = next((l for l in lists if l.id == list_id), lists[0] if lists else None)
-    return templates.TemplateResponse("index.html", {
-        "request": request,
-        "user": user,
-        "lists": lists,
-        "active_list": active_list,
-    })
+        if not selected_list:
+            st.info("Create a list in the sidebar to get started.")
+        else:
+            col_title, col_del = st.columns([5, 1])
+            col_title.header(selected_list.name)
+            if col_del.button("Delete List", type="secondary"):
+                db.delete(selected_list)
+                db.commit()
+                st.rerun()
 
-@app.post("/lists")
-def create_list(request: Request, name: str = Form(...), db: Session = Depends(get_db)):
-    user = get_current_user(request, db)
-    if not user:
-        return RedirectResponse("/login", status_code=303)
-    new_list = TodoList(name=name.strip(), user_id=user.id)
-    db.add(new_list)
-    db.commit()
-    db.refresh(new_list)
-    return RedirectResponse(f"/?list_id={new_list.id}", status_code=303)
+            with st.form("add_item_form", clear_on_submit=True):
+                c1, c2 = st.columns([5, 1])
+                item_text = c1.text_input("New task", label_visibility="collapsed", placeholder="Add a task...")
+                if c2.form_submit_button("Add Item", use_container_width=True) and item_text.strip():
+                    db.add(TodoItem(content=item_text.strip(), list_id=selected_list.id))
+                    db.commit()
+                    st.rerun()
 
-@app.post("/lists/{list_id}/delete")
-def delete_list(list_id: int, request: Request, db: Session = Depends(get_db)):
-    user = get_current_user(request, db)
-    if not user:
-        return RedirectResponse("/login", status_code=303)
-    todo_list = db.query(TodoList).filter(TodoList.id == list_id, TodoList.user_id == user.id).first()
-    if todo_list:
-        db.delete(todo_list)
-        db.commit()
-    return RedirectResponse("/", status_code=303)
+            items = sorted(selected_list.items, key=lambda i: (i.is_done, i.id))
+            for item in items:
+                c_chk, c_txt, c_rm = st.columns([0.5, 8, 1])
+                checked = c_chk.checkbox("Done", value=item.is_done, key=f"chk_{item.id}", label_visibility="collapsed")
+                if checked != item.is_done:
+                    item.is_done = checked
+                    db.commit()
+                    st.rerun()
 
-@app.post("/lists/{list_id}/items")
-def add_item(list_id: int, request: Request, content: str = Form(...), db: Session = Depends(get_db)):
-    user = get_current_user(request, db)
-    if not user:
-        return RedirectResponse("/login", status_code=303)
-    todo_list = db.query(TodoList).filter(TodoList.id == list_id, TodoList.user_id == user.id).first()
-    if todo_list and content.strip():
-        db.add(TodoItem(content=content.strip(), list_id=list_id))
-        db.commit()
-    return RedirectResponse(f"/?list_id={list_id}", status_code=303)
+                c_txt.markdown(f"~~{item.content}~~" if item.is_done else item.content)
 
-@app.post("/items/{item_id}/toggle")
-def toggle_item(item_id: int, request: Request, db: Session = Depends(get_db)):
-    user = get_current_user(request, db)
-    if not user:
-        return RedirectResponse("/login", status_code=303)
-    item = db.query(TodoItem).join(TodoList).filter(TodoItem.id == item_id, TodoList.user_id == user.id).first()
-    if item:
-        item.is_done = not item.is_done
-        db.commit()
-        return RedirectResponse(f"/?list_id={item.list_id}", status_code=303)
-    return RedirectResponse("/", status_code=303)
-
-@app.post("/items/{item_id}/delete")
-def delete_item(item_id: int, request: Request, db: Session = Depends(get_db)):
-    user = get_current_user(request, db)
-    if not user:
-        return RedirectResponse("/login", status_code=303)
-    item = db.query(TodoItem).join(TodoList).filter(TodoItem.id == item_id, TodoList.user_id == user.id).first()
-    if item:
-        list_id = item.list_id
-        db.delete(item)
-        db.commit()
-        return RedirectResponse(f"/?list_id={list_id}", status_code=303)
-    return RedirectResponse("/", status_code=303)
+                if c_rm.button("✕", key=f"del_{item.id}"):
+                    db.delete(item)
+                    db.commit()
+                    st.rerun()
+finally:
+    db.close()
