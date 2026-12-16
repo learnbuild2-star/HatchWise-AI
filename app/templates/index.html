@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>ATF To-Do</title>
+  <script src="https://tailwindcss.com"></script>
+</head>
+<body class="min-h-screen bg-gray-50 text-gray-900">
+  <header class="bg-white border-b border-gray-200">
+    <div class="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between">
+      <span class="font-bold text-lg">ATF To-Do</span>
+      <div class="flex items-center gap-3">
+        <span class="text-sm text-gray-500">{{ user.email }}</span>
+        <form method="post" action="/logout">
+          <button class="rounded-lg border px-3 py-1.5 text-sm hover:bg-gray-100">Log Out</button>
+        </form>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-5xl mx-auto px-4 py-6 grid grid-cols-1 md:grid-cols-[260px_1fr] gap-6 items-start">
+    <aside class="bg-white rounded-xl border border-gray-200 p-4">
+      <h2 class="text-xs font-semibold uppercase text-gray-500">My Lists</h2>
+      <form method="post" action="/lists" class="mt-3 flex gap-2">
+        <input name="name" placeholder="New list..." required class="min-w-0 flex-1 rounded-lg border px-3 py-1.5 text-sm" />
+        <button class="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white">Add</button>
+      </form>
+      <ul class="mt-4 space-y-1">
+        {% for lst in lists %}
+          <li>
+            <a href="/?list_id={{ lst.id }}" class="block rounded-lg px-3 py-2 text-sm {% if active_list and lst.id == active_list.id %}bg-blue-50 text-blue-700 font-semibold{% else %}hover:bg-gray-100{% endif %}">
+              {{ lst.name }}
+            </a>
+          </li>
+        {% endfor %}
+      </ul>
+    </aside>
+
+    <section class="bg-white rounded-xl border border-gray-200 p-6">
+      {% if not active_list %}
+        <p class="py-12 text-center text-sm text-gray-500">Create a list on the left to get started.</p>
+      {% else %}
+        <div class="flex items-center justify-between pb-4 border-b">
+          <h1 class="text-xl font-bold">{{ active_list.name }}</h1>
+          <form method="post" action="/lists/{{ active_list.id }}/delete">
+            <button class="rounded-lg border border-red-200 px-3 py-1 text-sm text-red-600 hover:bg-red-50">Delete List</button>
+          </form>
+        </div>
+
+        <form method="post" action="/lists/{{ active_list.id }}/items" class="mt-4 flex gap-2">
+          <input name="content" placeholder="Add a task..." required class="flex-1 rounded-lg border px-3 py-2 text-sm" />
+          <button class="rounded-lg bg-blue-600 px-4 py-2 text-sm text-white">Add Item</button>
+        </form>
+
+        <ul class="mt-4 divide-y">
+          {% for item in active_list.items %}
+            <li class="py-2.5 flex items-center justify-between gap-2">
+              <form method="post" action="/items/{{ item.id }}/toggle" class="flex items-center gap-3 flex-1">
+                <button class="h-5 w-5 rounded border flex items-center justify-center text-xs {% if item.is_done %}bg-blue-600 text-white border-blue-600{% endif %}">
+                  {% if item.is_done %}✓{% endif %}
+                </button>
+                <span class="text-sm {% if item.is_done %}line-through text-gray-400{% endif %}">{{ item.content }}</span>
+              </form>
+              <form method="post" action="/items/{{ item.id }}/delete">
+                <button class="text-xs text-red-500 hover:underline">Delete</button>
+              </form>
+            </li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+    </section>
+  </main>
+</body>
+</html>
