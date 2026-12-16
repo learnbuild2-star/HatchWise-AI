@@ -1,28 +1,37 @@
 import os
 from pathlib import Path
 from typing import Optional
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Form, Depends
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 from sqlalchemy import create_engine, Column, Integer, String, Boolean, ForeignKey
 from sqlalchemy.orm import sessionmaker, declarative_base, relationship, Session
+from sqlalchemy.pool import NullPool
 from passlib.context import CryptContext
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# Database setup: uses PostgreSQL if DATABASE_URL is set, otherwise local SQLite
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./todo.db")
+# 1. Database URL normalization
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:////tmp/todo.db")
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args)
+if DATABASE_URL.startswith("sqlite"):
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+else:
+    engine = create_engine(
+        DATABASE_URL,
+        poolclass=NullPool,
+        connect_args={"sslmode": "require"},
+    )
+
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
-# Models
+# 2. Models
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True, index=True)
@@ -46,10 +55,21 @@ class TodoItem(Base):
     list_id = Column(Integer, ForeignKey("lists.id"), nullable=False)
     todo_list = relationship("TodoList", back_populates="items")
 
-Base.metadata.create_all(bind=engine)
+_tables_created = False
 
-# App & Security setup
-app = FastAPI()
+def ensure_tables():
+    global _tables_created
+    if not _tables_created:
+        Base.metadata.create_all(bind=engine)
+        _tables_created = True
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    ensure_tables()
+    yield
+
+# 3. App & Security setup
+app = FastAPI(lifespan=lifespan)
 app.add_middleware(SessionMiddleware, secret_key=os.getenv("SECRET_KEY", "change-me-in-production"))
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
@@ -57,6 +77,7 @@ BASE_DIR = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 def get_db():
+    ensure_tables()
     db = SessionLocal()
     try:
         yield db
