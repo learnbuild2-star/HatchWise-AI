@@ -222,6 +222,157 @@ def render_auth():
 def confirm_delete_dialog(list_id: int, list_name: str):
     # --- UI: EDIT PROFILE DIALOG ---
 @st.dialog("Edit Profile")
+# --- UI: EDIT PROFILE DIALOG ---
+@st.dialog("Account & Profile Settings")
+def edit_profile_dialog(user: dict):
+    tab_profile, tab_password, tab_danger = st.tabs(
+        ["Profile Info", "Change Password", "Delete Account"]
+    )
+
+    # --- TAB 1: PROFILE INFO ---
+    with tab_profile:
+        with st.form("edit_profile_form"):
+            updated_username = st.text_input("Username", value=user["username"]).strip()
+            updated_email = st.text_input(
+                "Email Address", value=user.get("email", "")
+            ).strip().lower()
+
+            col1, col2 = st.columns(2)
+            with col1:
+                save_clicked = st.form_submit_button(
+                    "Save Changes", type="primary", use_container_width=True
+                )
+            with col2:
+                cancel_clicked = st.form_submit_button("Cancel", use_container_width=True)
+
+            if cancel_clicked:
+                st.rerun()
+
+            if save_clicked:
+                if not updated_username or not updated_email:
+                    st.error("Both username and email are required.")
+                elif not is_valid_username(updated_username):
+                    st.error(
+                        "Username must be 3–30 characters using letters, numbers, dots, hyphens, or underscores."
+                    )
+                elif not is_valid_email(updated_email):
+                    st.error("Please enter a valid email address (e.g., name@example.com).")
+                else:
+                    with get_conn() as conn:
+                        dup_user = conn.execute(
+                            "SELECT id FROM users WHERE LOWER(username) = ? AND id != ?",
+                            (updated_username.lower(), user["id"]),
+                        ).fetchone()
+                        dup_email = conn.execute(
+                            "SELECT id FROM users WHERE LOWER(email) = ? AND id != ?",
+                            (updated_email, user["id"]),
+                        ).fetchone()
+
+                        if dup_user:
+                            st.error(f"The username '{updated_username}' is already taken.")
+                        elif dup_email:
+                            st.error(
+                                f"The email '{updated_email}' is already linked to another account."
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE users SET username = ?, email = ? WHERE id = ?",
+                                (updated_username, updated_email, user["id"]),
+                            )
+                            st.session_state.user["username"] = updated_username
+                            st.session_state.user["email"] = updated_email
+                            st.rerun()
+
+    # --- TAB 2: CHANGE PASSWORD ---
+    with tab_password:
+        with st.form("change_password_form"):
+            current_pw = st.text_input("Current Password", type="password")
+            new_pw = st.text_input("New Password", type="password")
+            confirm_pw = st.text_input("Confirm New Password", type="password")
+
+            pw_col1, pw_col2 = st.columns(2)
+            with pw_col1:
+                update_pw_clicked = st.form_submit_button(
+                    "Update Password", type="primary", use_container_width=True
+                )
+            with pw_col2:
+                cancel_pw_clicked = st.form_submit_button("Cancel", use_container_width=True)
+
+            if cancel_pw_clicked:
+                st.rerun()
+
+            if update_pw_clicked:
+                if not current_pw or not new_pw or not confirm_pw:
+                    st.error("All password fields are required.")
+                elif len(new_pw) < 6:
+                    st.error("New password must be at least 6 characters long.")
+                elif new_pw != confirm_pw:
+                    st.error("New passwords do not match.")
+                elif current_pw == new_pw:
+                    st.error("New password must be different from your current password.")
+                else:
+                    with get_conn() as conn:
+                        row = conn.execute(
+                            "SELECT password_hash FROM users WHERE id = ?",
+                            (user["id"],),
+                        ).fetchone()
+
+                        if not row or row["password_hash"] != hash_password(current_pw):
+                            st.error("Current password is incorrect.")
+                        else:
+                            conn.execute(
+                                "UPDATE users SET password_hash = ? WHERE id = ?",
+                                (hash_password(new_pw), user["id"]),
+                            )
+                            st.success("Password updated successfully!")
+
+    # --- TAB 3: DELETE ACCOUNT ---
+    with tab_danger:
+        st.error(
+            "⚠️ **Permanent Action**: Deleting your account will permanently erase your profile, "
+            "all of your to-do lists, and all tasks. This cannot be undone."
+        )
+        with st.form("delete_account_form"):
+            confirm_pw_del = st.text_input(
+                "Enter your password to confirm account deletion", type="password"
+            )
+            confirm_check = st.checkbox(
+                "I understand that my account and all lists will be permanently deleted."
+            )
+
+            del_col1, del_col2 = st.columns(2)
+            with del_col1:
+                delete_clicked = st.form_submit_button(
+                    "Permanently Delete Account", type="primary", use_container_width=True
+                )
+            with del_col2:
+                cancel_del_clicked = st.form_submit_button("Cancel", use_container_width=True)
+
+            if cancel_del_clicked:
+                st.rerun()
+
+            if delete_clicked:
+                if not confirm_pw_del:
+                    st.error("Please enter your password to confirm.")
+                elif not confirm_check:
+                    st.error("Please check the confirmation box first.")
+                else:
+                    with get_conn() as conn:
+                        row = conn.execute(
+                            "SELECT password_hash FROM users WHERE id = ?",
+                            (user["id"],),
+                        ).fetchone()
+
+                        if not row or row["password_hash"] != hash_password(confirm_pw_del):
+                            st.error("Incorrect password. Account was not deleted.")
+                        else:
+                            # ON DELETE CASCADE automatically removes sessions, lists, and items
+                            conn.execute("DELETE FROM users WHERE id = ?", (user["id"],))
+                            if cookies.get("session_token"):
+                                cookies.remove("session_token")
+                            st.session_state.clear()
+                            st.rerun()
+
 def edit_profile_dialog(user: dict):
     with st.form("edit_profile_form"):
         updated_username = st.text_input("Username", value=user["username"]).strip()
