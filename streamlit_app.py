@@ -1,8 +1,9 @@
-import streamlit as st
-import sqlite3
-import hashlib
+import re
 import uuid
+import hashlib
+import sqlite3
 from datetime import datetime, timedelta
+import streamlit as st
 from streamlit_cookies_controller import CookieController
 
 st.set_page_config(page_title="TaskFlow", page_icon="✅", layout="wide")
@@ -13,12 +14,14 @@ SESSION_DAYS = 7
 # Initialize Cookie Controller for persistent sessions
 cookies = CookieController()
 
+
 # --- DATABASE SETUP ---
 def get_conn():
     conn = sqlite3.connect(DB_NAME, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
+
 
 def init_db():
     with get_conn() as conn:
@@ -49,11 +52,28 @@ def init_db():
             );
         """)
 
+
 init_db()
 
-# --- AUTH & SESSION HELPERS ---
+
+# --- AUTH & VALIDATION HELPERS ---
 def hash_password(password: str) -> str:
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+def is_valid_identifier(identifier: str) -> tuple[bool, str]:
+    """Validates whether the input is a valid email or a valid username."""
+    if "@" in identifier:
+        email_pattern = r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
+        if not re.match(email_pattern, identifier):
+            return False, "Please enter a valid email address (e.g., name@example.com)."
+        return True, ""
+    else:
+        username_pattern = r"^[a-zA-Z0-9_.-]{3,30}$"
+        if not re.match(username_pattern, identifier):
+            return False, "Usernames must be 3–30 characters using letters, numbers, dots, hyphens, or underscores."
+        return True, ""
+
 
 def create_session(user_id: int) -> str:
     token = str(uuid.uuid4())
@@ -66,12 +86,11 @@ def create_session(user_id: int) -> str:
     cookies.set("session_token", token, max_age=SESSION_DAYS * 86400)
     return token
 
+
 def get_current_user():
-    # 1. Check Streamlit session state first
     if "user" in st.session_state and st.session_state.user:
         return st.session_state.user
 
-    # 2. Fall back to browser cookie across page refreshes
     token = cookies.get("session_token")
     if not token:
         return None
@@ -90,7 +109,6 @@ def get_current_user():
         if not row:
             return None
 
-        # Check expiration
         if datetime.fromisoformat(row["expires_at"]) < datetime.utcnow():
             conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
             cookies.remove("session_token")
@@ -99,6 +117,7 @@ def get_current_user():
         user = {"id": row["id"], "username": row["username"]}
         st.session_state.user = user
         return user
+
 
 def logout():
     token = cookies.get("session_token")
@@ -109,6 +128,7 @@ def logout():
     st.session_state.clear()
     st.rerun()
 
+
 # --- UI: AUTHENTICATION PAGE ---
 def render_auth():
     st.title("✅ TaskFlow")
@@ -116,22 +136,22 @@ def render_auth():
 
     with tab_login:
         with st.form("login_form"):
-            username = st.text_input("Username").strip()
+            identifier = st.text_input("Email or Username").strip().lower()
             password = st.text_input("Password", type="password")
             submitted = st.form_submit_button("Log In", use_container_width=True)
 
             if submitted:
-                if not username or not password:
-                    st.error("Please fill in both username and password.")
+                if not identifier or not password:
+                    st.error("Please fill in both your email/username and password.")
                 else:
                     with get_conn() as conn:
                         user = conn.execute(
-                            "SELECT id, username, password_hash FROM users WHERE username = ?",
-                            (username,),
+                            "SELECT id, username, password_hash FROM users WHERE LOWER(username) = ?",
+                            (identifier,),
                         ).fetchone()
 
                     if not user or user["password_hash"] != hash_password(password):
-                        st.error("Invalid username or password.")
+                        st.error("Invalid email/username or password.")
                     else:
                         create_session(user["id"])
                         st.session_state.user = {"id": user["id"], "username": user["username"]}
@@ -139,14 +159,22 @@ def render_auth():
 
     with tab_signup:
         with st.form("signup_form"):
-            new_user = st.text_input("Choose a Username").strip()
+            new_identifier = st.text_input(
+                "Email or Username",
+                placeholder="you@example.com or your_username",
+            ).strip().lower()
             new_pass = st.text_input("Choose a Password", type="password")
             confirm_pass = st.text_input("Confirm Password", type="password")
             submitted = st.form_submit_button("Create Account", use_container_width=True)
 
             if submitted:
-                if not new_user or not new_pass or not confirm_pass:
+                valid, err_msg = is_valid_identifier(new_identifier)
+                if not new_identifier or not new_pass or not confirm_pass:
                     st.error("All fields are required.")
+                elif not valid:
+                    st.error(err_msg)
+                elif len(new_pass) < 6:
+                    st.error("Password must be at least 6 characters long.")
                 elif new_pass != confirm_pass:
                     st.error("Passwords do not match.")
                 else:
@@ -154,14 +182,15 @@ def render_auth():
                         with get_conn() as conn:
                             cur = conn.execute(
                                 "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                                (new_user, hash_password(new_pass)),
+                                (new_identifier, hash_password(new_pass)),
                             )
                             user_id = cur.lastrowid
                         create_session(user_id)
-                        st.session_state.user = {"id": user_id, "username": new_user}
+                        st.session_state.user = {"id": user_id, "username": new_identifier}
                         st.rerun()
                     except sqlite3.IntegrityError:
-                        st.error(f"The username '{new_user}' is already taken. Please choose another.")
+                        st.error(f"An account with '{new_identifier}' already exists. Please log in or choose another.")
+
 
 # --- UI: DELETE CONFIRMATION DIALOG ---
 @st.dialog("Confirm List Deletion")
