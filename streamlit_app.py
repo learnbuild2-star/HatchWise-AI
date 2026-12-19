@@ -241,6 +241,7 @@ def render_dashboard(user):
                         confirm_delete_dialog(list_id, lst["name"])
 
                 # Inline Rename Form
+                
                 if st.session_state.get(f"renaming_{list_id}", False):
                     with st.form(f"rename_form_{list_id}"):
                         new_name = st.text_input("New list name", value=lst["name"]).strip()
@@ -249,3 +250,103 @@ def render_dashboard(user):
                             if st.form_submit_button("Save Name", use_container_width=True):
                                 if new_name:
                                     with get_conn() as conn:
+                                        conn.execute(
+                                            "UPDATE lists SET name = ? WHERE id = ?",
+                                            (new_name, list_id),
+                                        )
+                                    st.session_state[f"renaming_{list_id}"] = False
+                                    st.rerun()
+                                else:
+                                    st.error("Name cannot be empty.")
+                        with r_col2:
+                            if st.form_submit_button("Cancel", use_container_width=True):
+                                st.session_state[f"renaming_{list_id}"] = False
+                                st.rerun()
+
+                st.divider()
+
+                # Add New Item Form
+                with st.form(f"add_item_form_{list_id}", clear_on_submit=True):
+                    add_c1, add_c2 = st.columns([4, 1])
+                    with add_c1:
+                        item_text = st.text_input(
+                            "New item",
+                            placeholder="Add a task...",
+                            label_visibility="collapsed",
+                        ).strip()
+                    with add_c2:
+                        if st.form_submit_button("Add", use_container_width=True):
+                            if item_text:
+                                with get_conn() as conn:
+                                    conn.execute(
+                                        "INSERT INTO items (list_id, text, completed) VALUES (?, ?, 0)",
+                                        (list_id, item_text),
+                                    )
+                                st.rerun()
+
+                # Fetch & Render Items
+                with get_conn() as conn:
+                    items = conn.execute(
+                        "SELECT id, text, completed FROM items WHERE list_id = ? ORDER BY completed ASC, id DESC",
+                        (list_id,),
+                    ).fetchall()
+
+                for item in items:
+                    item_id = item["id"]
+                    is_editing = st.session_state.get(f"editing_item_{item_id}", False)
+
+                    if is_editing:
+                        with st.form(f"edit_item_form_{item_id}"):
+                            edited_text = st.text_input(
+                                "Edit task",
+                                value=item["text"],
+                                label_visibility="collapsed",
+                            ).strip()
+                            ec1, ec2 = st.columns(2)
+                            with ec1:
+                                if st.form_submit_button("Save", use_container_width=True):
+                                    if edited_text:
+                                        with get_conn() as conn:
+                                            conn.execute(
+                                                "UPDATE items SET text = ? WHERE id = ?",
+                                                (edited_text, item_id),
+                                            )
+                                        st.session_state[f"editing_item_{item_id}"] = False
+                                        st.rerun()
+                            with ec2:
+                                if st.form_submit_button("Cancel", use_container_width=True):
+                                    st.session_state[f"editing_item_{item_id}"] = False
+                                    st.rerun()
+                    else:
+                        ic1, ic2, ic3 = st.columns([7, 1, 1])
+                        with ic1:
+                            label = f"~~{item['text']}~~" if item["completed"] else item["text"]
+                            checked = st.checkbox(
+                                label,
+                                value=bool(item["completed"]),
+                                key=f"chk_{item_id}",
+                            )
+                            if checked != bool(item["completed"]):
+                                with get_conn() as conn:
+                                    conn.execute(
+                                        "UPDATE items SET completed = ? WHERE id = ?",
+                                        (int(checked), item_id),
+                                    )
+                                st.rerun()
+                        with ic2:
+                            if st.button("✏️", key=f"edit_item_btn_{item_id}", help="Edit item"):
+                                st.session_state[f"editing_item_{item_id}"] = True
+                                st.rerun()
+                        with ic3:
+                            if st.button("✕", key=f"del_item_btn_{item_id}", help="Delete item"):
+                                with get_conn() as conn:
+                                    conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+                                st.rerun()
+
+
+# --- APP ENTRYPOINT ---
+current_user = get_current_user()
+if current_user:
+    render_dashboard(current_user)
+else:
+    render_auth()
