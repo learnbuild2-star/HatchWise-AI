@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, date
 import streamlit as st
 from streamlit_cookies_controller import CookieController
 
-st.set_page_config(page_title="hatchwise AI", page_icon="✅", layout="wide")
+st.set_page_config(page_title="HatchWise AI", page_icon="✅", layout="wide")
 
 DB_NAME = "todo_app.db"
 SESSION_DAYS = 7
@@ -145,7 +145,7 @@ def logout():
     st.rerun()
 # --- UI: AUTHENTICATION PAGE ---
 def render_auth():
-    st.title("✅ TaskFlow")
+    st.title("✅ HatchWise AI")
     tab_login, tab_signup = st.tabs(["Log In", "Sign Up"])
 
     with tab_login:
