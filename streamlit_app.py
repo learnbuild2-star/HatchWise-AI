@@ -419,7 +419,6 @@ def render_dashboard(user: dict):
 
     st.title("📋 My Lists Dashboard")
 
-    # --- GLOBAL TASK FILTERS ---
     f_col1, f_col2, f_col3 = st.columns(3)
     with f_col1:
         priority_filter = st.multiselect(
@@ -459,134 +458,134 @@ def render_dashboard(user: dict):
 
     today_str = date.today().isoformat()
     cols = st.columns(2)
-
     for idx, lst in enumerate(lists):
-        list_id = lst["id"]
         with cols[idx % 2]:
-            with st.container(border=True):
-                top_col1, top_col2, top_col3 = st.columns([6, 1, 1])
-                with top_col1:
-                    st.subheader(lst["name"])
-                    st.caption(f"**{lst['open_count']}** open of {lst['total_count']} total items")
-                with top_col2:
-                    if st.button("✏️", key=f"rename_btn_{list_id}", help="Rename list"):
-                        st.session_state[f"renaming_{list_id}"] = not st.session_state.get(
-                            f"renaming_{list_id}", False
-                        )
-                with top_col3:
-                    if st.button("🗑️", key=f"del_btn_{list_id}", help="Delete list"):
-                        confirm_delete_dialog(list_id, lst["name"])
+            render_list_card(lst, priority_filter, due_filter, status_filter, today_str)
 
-                if st.session_state.get(f"renaming_{list_id}", False):
-                    with st.form(f"rename_form_{list_id}"):
-                        new_name = st.text_input("New list name", value=lst["name"]).strip()
-                        r_col1, r_col2 = st.columns(2)
-                        with r_col1:
-                            if st.form_submit_button("Save Name", use_container_width=True):
-                                if new_name:
-                                    with get_conn() as conn:
-                                        conn.execute(
-                                            "UPDATE lists SET name = ? WHERE id = ?",
-                                            (new_name, list_id),
-                                        )
-                                    st.session_state[f"renaming_{list_id}"] = False
-                                    st.rerun()
-                                else:
-                                    st.error("Name cannot be empty.")
-                        with r_col2:
-                            if st.form_submit_button("Cancel", use_container_width=True):
-                                st.session_state[f"renaming_{list_id}"] = False
-                                st.rerun()
 
-                st.divider()
+# --- HELPER: SINGLE LIST CARD ---
+def render_list_card(lst, priority_filter, due_filter, status_filter, today_str: str):
+    list_id = lst["id"]
+    with st.container(border=True):
+        top_col1, top_col2, top_col3 = st.columns([6, 1, 1])
+        with top_col1:
+            st.subheader(lst["name"])
+            st.caption(f"**{lst['open_count']}** open of {lst['total_count']} total items")
+        with top_col2:
+            if st.button("✏️", key=f"rename_btn_{list_id}", help="Rename list"):
+                st.session_state[f"renaming_{list_id}"] = not st.session_state.get(
+                    f"renaming_{list_id}", False
+                )
+        with top_col3:
+            if st.button("🗑️", key=f"del_btn_{list_id}", help="Delete list"):
+                confirm_delete_dialog(list_id, lst["name"])
 
-                # Add New Item Form
-                with st.form(f"add_item_form_{list_id}", clear_on_submit=True):
-                    item_text = st.text_input(
-                        "New item",
-                        placeholder="Add a task...",
-                        label_visibility="collapsed",
-                    ).strip()
-                    meta_c1, meta_c2, meta_c3 = st.columns([2, 2, 1])
-                    with meta_c1:
-                        item_priority = st.selectbox(
-                            "Priority",
-                            options=["High", "Medium", "Low"],
-                            index=1,
-                            label_visibility="collapsed",
-                        )
-                    with meta_c2:
-                        item_due = st.date_input(
-                            "Due Date",
-                            value=None,
-                            format="YYYY-MM-DD",
-                            label_visibility="collapsed",
-                        )
-                    with meta_c3:
-                        if st.form_submit_button("Add", use_container_width=True):
-                            if item_text:
-                                due_val = item_due.isoformat() if item_due else None
-                                with get_conn() as conn:
-                                    conn.execute(
-                                        """
-                                        INSERT INTO items (list_id, text, completed, priority, due_date)
-                                        VALUES (?, ?, 0, ?, ?)
-                                        """,
-                                        (list_id, item_text, item_priority, due_val),
-                                    )
-                                st.rerun()
+        if st.session_state.get(f"renaming_{list_id}", False):
+            with st.form(f"rename_form_{list_id}"):
+                new_name = st.text_input("New list name", value=lst["name"]).strip()
+                r_col1, r_col2 = st.columns(2)
+                with r_col1:
+                    if st.form_submit_button("Save Name", use_container_width=True):
+                        if new_name:
+                            with get_conn() as conn:
+                                conn.execute(
+                                    "UPDATE lists SET name = ? WHERE id = ?",
+                                    (new_name, list_id),
+                                )
+                            st.session_state[f"renaming_{list_id}"] = False
+                            st.rerun()
+                        else:
+                            st.error("Name cannot be empty.")
+                with r_col2:
+                    if st.form_submit_button("Cancel", use_container_width=True):
+                        st.session_state[f"renaming_{list_id}"] = False
+                        st.rerun()
 
-                # Fetch & Sort Items
-                with get_conn() as conn:
-                    items = conn.execute(
-                        """
-                        SELECT id, text, completed,
-                               COALESCE(priority, 'Medium') AS priority,
-                               due_date
-                        FROM items
-                        WHERE list_id = ?
-                        ORDER BY
-                            completed ASC,
-                            CASE COALESCE(priority, 'Medium')
-                                WHEN 'High' THEN 1
-                                WHEN 'Medium' THEN 2
-                                WHEN 'Low' THEN 3
-                            END ASC,
-                            CASE WHEN due_date IS NULL THEN 1 ELSE 0 END ASC,
-                            due_date ASC,
-                            id DESC
-                        """,
-                        (list_id,),
-                    ).fetchall()
+        st.divider()
 
-                # Filter Items
-                filtered_items = []
-                for item in items:
-                    if item["priority"] not in priority_filter:
-                        continue
-                    if status_filter == "Open Only" and item["completed"]:
-                        continue
-                    if status_filter == "Completed Only" and not item["completed"]:
-                        continue
+        with st.form(f"add_item_form_{list_id}", clear_on_submit=True):
+            item_text = st.text_input(
+                "New item",
+                placeholder="Add a task...",
+                label_visibility="collapsed",
+            ).strip()
+            meta_c1, meta_c2, meta_c3 = st.columns([2, 2, 1])
+            with meta_c1:
+                item_priority = st.selectbox(
+                    "Priority",
+                    options=["High", "Medium", "Low"],
+                    index=1,
+                    label_visibility="collapsed",
+                )
+            with meta_c2:
+                item_due = st.date_input(
+                    "Due Date",
+                    value=None,
+                    format="YYYY-MM-DD",
+                    label_visibility="collapsed",
+                )
+            with meta_c3:
+                if st.form_submit_button("Add", use_container_width=True):
+                    if item_text:
+                        due_val = item_due.isoformat() if item_due else None
+                        with get_conn() as conn:
+                            conn.execute(
+                                """
+                                INSERT INTO items (list_id, text, completed, priority, due_date)
+                                VALUES (?, ?, 0, ?, ?)
+                                """,
+                                (list_id, item_text, item_priority, due_val),
+                            )
+                        st.rerun()
 
-                    d_val = item["due_date"]
-                    if due_filter == "Overdue" and (not d_val or d_val >= today_str or item["completed"]):
-                        continue
-                    elif due_filter == "Due Today" and d_val != today_str:
-                        continue
-                    elif due_filter == "Upcoming" and (not d_val or d_val <= today_str):
-                        continue
-                    elif due_filter == "No Due Date" and d_val is not None:
-                        continue
+        with get_conn() as conn:
+            items = conn.execute(
+                """
+                SELECT id, text, completed,
+                       COALESCE(priority, 'Medium') AS priority,
+                       due_date
+                FROM items
+                WHERE list_id = ?
+                ORDER BY
+                    completed ASC,
+                    CASE COALESCE(priority, 'Medium')
+                        WHEN 'High' THEN 1
+                        WHEN 'Medium' THEN 2
+                        WHEN 'Low' THEN 3
+                    END ASC,
+                    CASE WHEN due_date IS NULL THEN 1 ELSE 0 END ASC,
+                    due_date ASC,
+                    id DESC
+                """,
+                (list_id,),
+            ).fetchall()
 
-                    filtered_items.append(item)
+        filtered_items = []
+        for item in items:
+            if item["priority"] not in priority_filter:
+                continue
+            if status_filter == "Open Only" and item["completed"]:
+                continue
+            if status_filter == "Completed Only" and not item["completed"]:
+                continue
 
-                if not filtered_items and items:
-                    st.caption("No tasks in this list match your active filters.")
+            d_val = item["due_date"]
+            if due_filter == "Overdue" and (not d_val or d_val >= today_str or item["completed"]):
+                continue
+            elif due_filter == "Due Today" and d_val != today_str:
+                continue
+            elif due_filter == "Upcoming" and (not d_val or d_val <= today_str):
+                continue
+            elif due_filter == "No Due Date" and d_val is not None:
+                continue
 
-                                for item in filtered_items:
-                    render_item_row(item, today_str)
+            filtered_items.append(item)
 
+        if not filtered_items and items:
+            st.caption("No tasks in this list match your active filters.")
+
+        for item in filtered_items:
+            render_item_row(item, today_str)
 
 # --- HELPER: SINGLE TASK ROW ---
 def render_item_row(item, today_str: str):
