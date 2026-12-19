@@ -283,13 +283,20 @@ def edit_profile_dialog(user: dict):
 # --- UI: DASHBOARD ---
 def render_dashboard(user):
     # Sidebar Header & Create List
-        with st.sidebar:
+            with st.sidebar:
         st.subheader(f"👤 {user['username']}")
         if user.get("email"):
             st.caption(f"✉️ {user['email']}")
-        if st.button("Log Out", use_container_width=True):
-            logout()
+
+        prof_col1, prof_col2 = st.columns(2)
+        with prof_col1:
+            if st.button("Edit Profile", use_container_width=True):
+                edit_profile_dialog(user)
+        with prof_col2:
+            if st.button("Log Out", use_container_width=True):
+                logout()
         st.divider()
+
 
         st.markdown("### ➕ New List")
         with st.form("new_list_form", clear_on_submit=True):
