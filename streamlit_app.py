@@ -29,6 +29,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT UNIQUE NOT NULL,
+                email TEXT UNIQUE NOT NULL,
                 password_hash TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS sessions (
@@ -51,6 +52,11 @@ def init_db():
                 FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
             );
         """)
+        # Safe migration if upgrading from an older DB without the email column
+        cols = [row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()]
+        if "email" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN email TEXT;")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email);")
 
 
 init_db()
@@ -61,18 +67,12 @@ def hash_password(password: str) -> str:
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
 
 
-def is_valid_identifier(identifier: str) -> tuple[bool, str]:
-    """Validates whether the input is a valid email or a valid username."""
-    if "@" in identifier:
-        email_pattern = r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"
-        if not re.match(email_pattern, identifier):
-            return False, "Please enter a valid email address (e.g., name@example.com)."
-        return True, ""
-    else:
-        username_pattern = r"^[a-zA-Z0-9_.-]{3,30}$"
-        if not re.match(username_pattern, identifier):
-            return False, "Usernames must be 3–30 characters using letters, numbers, dots, hyphens, or underscores."
-        return True, ""
+def is_valid_email(email: str) -> bool:
+    return bool(re.match(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", email))
+
+
+def is_valid_username(username: str) -> bool:
+    return bool(re.match(r"^[a-zA-Z0-9_.-]{3,30}$", username))
 
 
 def create_session(user_id: int) -> str:
@@ -98,7 +98,7 @@ def get_current_user():
     with get_conn() as conn:
         row = conn.execute(
             """
-            SELECT u.id, u.username, s.expires_at
+            SELECT u.id, u.username, u.email, s.expires_at
             FROM sessions s
             JOIN users u ON s.user_id = u.id
             WHERE s.token = ?
@@ -114,7 +114,11 @@ def get_current_user():
             cookies.remove("session_token")
             return None
 
-        user = {"id": row["id"], "username": row["username"]}
+        user = {
+            "id": row["id"],
+            "username": row["username"],
+            "email": row["email"] or "",
+        }
         st.session_state.user = user
         return user
 
@@ -146,51 +150,72 @@ def render_auth():
                 else:
                     with get_conn() as conn:
                         user = conn.execute(
-                            "SELECT id, username, password_hash FROM users WHERE LOWER(username) = ?",
-                            (identifier,),
+                            """
+                            SELECT id, username, email, password_hash
+                            FROM users
+                            WHERE LOWER(username) = ? OR LOWER(email) = ?
+                            """,
+                            (identifier, identifier),
                         ).fetchone()
 
                     if not user or user["password_hash"] != hash_password(password):
                         st.error("Invalid email/username or password.")
                     else:
                         create_session(user["id"])
-                        st.session_state.user = {"id": user["id"], "username": user["username"]}
+                        st.session_state.user = {
+                            "id": user["id"],
+                            "username": user["username"],
+                            "email": user["email"] or "",
+                        }
                         st.rerun()
 
     with tab_signup:
         with st.form("signup_form"):
-            new_identifier = st.text_input(
-                "Email or Username",
-                placeholder="you@example.com or your_username",
-            ).strip().lower()
-            new_pass = st.text_input("Choose a Password", type="password")
+            new_username = st.text_input("Username", placeholder="e.g., alex_dev").strip()
+            new_email = st.text_input("Email Address", placeholder="you@example.com").strip().lower()
+            new_pass = st.text_input("Password", type="password")
             confirm_pass = st.text_input("Confirm Password", type="password")
             submitted = st.form_submit_button("Create Account", use_container_width=True)
 
             if submitted:
-                valid, err_msg = is_valid_identifier(new_identifier)
-                if not new_identifier or not new_pass or not confirm_pass:
+                if not new_username or not new_email or not new_pass or not confirm_pass:
                     st.error("All fields are required.")
-                elif not valid:
-                    st.error(err_msg)
+                elif not is_valid_username(new_username):
+                    st.error("Username must be 3–30 characters using letters, numbers, dots, hyphens, or underscores.")
+                elif not is_valid_email(new_email):
+                    st.error("Please enter a valid email address (e.g., name@example.com).")
                 elif len(new_pass) < 6:
                     st.error("Password must be at least 6 characters long.")
                 elif new_pass != confirm_pass:
                     st.error("Passwords do not match.")
                 else:
-                    try:
-                        with get_conn() as conn:
+                    with get_conn() as conn:
+                        existing_user = conn.execute(
+                            "SELECT id FROM users WHERE LOWER(username) = ?",
+                            (new_username.lower(),),
+                        ).fetchone()
+                        existing_email = conn.execute(
+                            "SELECT id FROM users WHERE LOWER(email) = ?",
+                            (new_email,),
+                        ).fetchone()
+
+                        if existing_user:
+                            st.error(f"The username '{new_username}' is already taken.")
+                        elif existing_email:
+                            st.error(f"An account with '{new_email}' already exists. Please log in.")
+                        else:
                             cur = conn.execute(
-                                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                                (new_identifier, hash_password(new_pass)),
+                                "INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)",
+                                (new_username, new_email, hash_password(new_pass)),
                             )
                             user_id = cur.lastrowid
-                        create_session(user_id)
-                        st.session_state.user = {"id": user_id, "username": new_identifier}
-                        st.rerun()
-                    except sqlite3.IntegrityError:
-                        st.error(f"An account with '{new_identifier}' already exists. Please log in or choose another.")
-
+                            create_session(user_id)
+                            st.session_state.user = {
+                                "id": user_id,
+                                "username": new_username,
+                                "email": new_email,
+                            }
+                            st.rerun()
 
 # --- UI: DELETE CONFIRMATION DIALOG ---
 @st.dialog("Confirm List Deletion")
