@@ -220,6 +220,55 @@ def render_auth():
 # --- UI: DELETE CONFIRMATION DIALOG ---
 @st.dialog("Confirm List Deletion")
 def confirm_delete_dialog(list_id: int, list_name: str):
+    # --- UI: EDIT PROFILE DIALOG ---
+@st.dialog("Edit Profile")
+def edit_profile_dialog(user: dict):
+    with st.form("edit_profile_form"):
+        updated_username = st.text_input("Username", value=user["username"]).strip()
+        updated_email = st.text_input("Email Address", value=user.get("email", "")).strip().lower()
+        
+        col1, col2 = st.columns(2)
+        with col1:
+            save_clicked = st.form_submit_button("Save Changes", type="primary", use_container_width=True)
+        with col2:
+            cancel_clicked = st.form_submit_button("Cancel", use_container_width=True)
+
+        if cancel_clicked:
+            st.rerun()
+
+        if save_clicked:
+            if not updated_username or not updated_email:
+                st.error("Both username and email are required.")
+            elif not is_valid_username(updated_username):
+                st.error("Username must be 3–30 characters using letters, numbers, dots, hyphens, or underscores.")
+            elif not is_valid_email(updated_email):
+                st.error("Please enter a valid email address (e.g., name@example.com).")
+            else:
+                with get_conn() as conn:
+                    # Check if another user already owns the new username or email
+                    dup_user = conn.execute(
+                        "SELECT id FROM users WHERE LOWER(username) = ? AND id != ?",
+                        (updated_username.lower(), user["id"]),
+                    ).fetchone()
+                    dup_email = conn.execute(
+                        "SELECT id FROM users WHERE LOWER(email) = ? AND id != ?",
+                        (updated_email, user["id"]),
+                    ).fetchone()
+
+                    if dup_user:
+                        st.error(f"The username '{updated_username}' is already taken.")
+                    elif dup_email:
+                        st.error(f"The email '{updated_email}' is already linked to another account.")
+                    else:
+                        conn.execute(
+                            "UPDATE users SET username = ?, email = ? WHERE id = ?",
+                            (updated_username, updated_email, user["id"]),
+                        )
+                        # Sync updated values into active session state
+                        st.session_state.user["username"] = updated_username
+                        st.session_state.user["email"] = updated_email
+                        st.rerun()
+
     st.warning(f"Are you sure you want to delete **{list_name}** and all its items? This cannot be undone.")
     col1, col2 = st.columns(2)
     with col1:
