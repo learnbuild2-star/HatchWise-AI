@@ -199,15 +199,23 @@ def render_auth():
                 elif new_pass != confirm_pass:
                     st.error("Passwords do not match.")
                 else:
-                    with get_conn() as conn:
-                        existing_user = conn.execute(
-                            "SELECT id FROM users WHERE LOWER(username) = ?",
-                            (new_username.lower(),),
-                        ).fetchone()
-                        existing_email = conn.execute(
-                            "SELECT id FROM users WHERE LOWER(email) = ?",
-                            (new_email,),
-                        ).fetchone()
+                                            else:
+                            with get_conn() as conn:
+                                cur = conn.execute(
+                                    "INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)",
+                                    (new_username, new_email, hash_password(new_pass)),
+                                )
+                                user_id = cur.lastrowid
+
+                            # Connection above is now closed & committed before creating the session
+                            create_session(user_id)
+                            st.session_state.user = {
+                                "id": user_id,
+                                "username": new_username,
+                                "email": new_email,
+                            }
+                            st.rerun()
+
 
                         if existing_user:
                             st.error(f"The username '{new_username}' is already taken.")
