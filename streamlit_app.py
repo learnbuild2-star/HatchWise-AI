@@ -2,7 +2,7 @@ import re
 import uuid
 import hashlib
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 import streamlit as st
 from streamlit_cookies_controller import CookieController
 
@@ -11,7 +11,12 @@ st.set_page_config(page_title="TaskFlow", page_icon="✅", layout="wide")
 DB_NAME = "todo_app.db"
 SESSION_DAYS = 7
 
-# Initialize Cookie Controller for persistent sessions
+PRIORITY_BADGES = {
+    "High": "🔴 High",
+    "Medium": "🟡 Medium",
+    "Low": "🟢 Low",
+}
+
 cookies = CookieController()
 
 
@@ -49,14 +54,21 @@ def init_db():
                 list_id INTEGER NOT NULL,
                 text TEXT NOT NULL,
                 completed INTEGER DEFAULT 0,
+                priority TEXT DEFAULT 'Medium',
+                due_date TEXT,
                 FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
             );
         """)
-        # Safe migration if upgrading from an older DB without the email column
-        cols = [row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()]
-        if "email" not in cols:
+        user_cols = [row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()]
+        if "email" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN email TEXT;")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email);")
+
+        item_cols = [row["name"] for row in conn.execute("PRAGMA table_info(items)").fetchall()]
+        if "priority" not in item_cols:
+            conn.execute("ALTER TABLE items ADD COLUMN priority TEXT DEFAULT 'Medium';")
+        if "due_date" not in item_cols:
+            conn.execute("ALTER TABLE items ADD COLUMN due_date TEXT;")
 
 
 init_db()
@@ -217,6 +229,7 @@ def render_auth():
                             }
                             st.rerun()
 
+
 # --- UI: DELETE CONFIRMATION DIALOG ---
 @st.dialog("Confirm List Deletion")
 def confirm_delete_dialog(list_id: int, list_name: str):
@@ -235,10 +248,10 @@ def confirm_delete_dialog(list_id: int, list_name: str):
 # --- UI: EDIT PROFILE DIALOG ---
 @st.dialog("Account & Profile Settings")
 def edit_profile_dialog(user: dict):
-    # ... rest of your edit_profile_dialog code ...
+    tab_profile, tab_password, tab_danger = st.tabs(
+        ["Profile Info", "Change Password", "Delete Account"]
+    )
 
-
-    # --- TAB 1: PROFILE INFO ---
     with tab_profile:
         with st.form("edit_profile_form"):
             updated_username = st.text_input("Username", value=user["username"]).strip()
@@ -247,52 +260,7 @@ def edit_profile_dialog(user: dict):
             ).strip().lower()
 
             col1, col2 = st.columns(2)
-            with col1:
-                save_clicked = st.form_submit_button(
-                    "Save Changes", type="primary", use_container_width=True
-                )
-            with col2:
-                cancel_clicked = st.form_submit_button("Cancel", use_container_width=True)
-
-            if cancel_clicked:
-                st.rerun()
-
-            if save_clicked:
-                if not updated_username or not updated_email:
-                    st.error("Both username and email are required.")
-                elif not is_valid_username(updated_username):
-                    st.error(
-                        "Username must be 3–30 characters using letters, numbers, dots, hyphens, or underscores."
-                    )
-                elif not is_valid_email(updated_email):
-                    st.error("Please enter a valid email address (e.g., name@example.com).")
-                else:
-                    with get_conn() as conn:
-                        dup_user = conn.execute(
-                            "SELECT id FROM users WHERE LOWER(username) = ? AND id != ?",
-                            (updated_username.lower(), user["id"]),
-                        ).fetchone()
-                        dup_email = conn.execute(
-                            "SELECT id FROM users WHERE LOWER(email) = ? AND id != ?",
-                            (updated_email, user["id"]),
-                        ).fetchone()
-
-                        if dup_user:
-                            st.error(f"The username '{updated_username}' is already taken.")
-                        elif dup_email:
-                            st.error(
-                                f"The email '{updated_email}' is already linked to another account."
-                            )
-                        else:
-                            conn.execute(
-                                "UPDATE users SET username = ?, email = ? WHERE id = ?",
-                                (updated_username, updated_email, user["id"]),
-                            )
-                            st.session_state.user["username"] = updated_username
-                            st.session_state.user["email"] = updated_email
-                            st.rerun()
-
-    # --- TAB 2: CHANGE PASSWORD ---
+ # --- TAB 2: CHANGE PASSWORD ---
     with tab_password:
         with st.form("change_password_form"):
             current_pw = st.text_input("Current Password", type="password")
