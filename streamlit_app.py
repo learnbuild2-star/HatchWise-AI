@@ -143,8 +143,6 @@ def logout():
         cookies.remove("session_token")
     st.session_state.clear()
     st.rerun()
-
-
 # --- UI: AUTHENTICATION PAGE ---
 def render_auth():
     st.title("✅ TaskFlow")
@@ -243,8 +241,6 @@ def confirm_delete_dialog(list_id: int, list_name: str):
     with col2:
         if st.button("Cancel", use_container_width=True):
             st.rerun()
-
-
 # --- UI: EDIT PROFILE DIALOG ---
 @st.dialog("Account & Profile Settings")
 def edit_profile_dialog(user: dict):
@@ -260,7 +256,51 @@ def edit_profile_dialog(user: dict):
             ).strip().lower()
 
             col1, col2 = st.columns(2)
- # --- TAB 2: CHANGE PASSWORD ---
+            with col1:
+                save_clicked = st.form_submit_button(
+                    "Save Changes", type="primary", use_container_width=True
+                )
+            with col2:
+                cancel_clicked = st.form_submit_button("Cancel", use_container_width=True)
+
+            if cancel_clicked:
+                st.rerun()
+
+            if save_clicked:
+                if not updated_username or not updated_email:
+                    st.error("Both username and email are required.")
+                elif not is_valid_username(updated_username):
+                    st.error(
+                        "Username must be 3–30 characters using letters, numbers, dots, hyphens, or underscores."
+                    )
+                elif not is_valid_email(updated_email):
+                    st.error("Please enter a valid email address (e.g., name@example.com).")
+                else:
+                    with get_conn() as conn:
+                        dup_user = conn.execute(
+                            "SELECT id FROM users WHERE LOWER(username) = ? AND id != ?",
+                            (updated_username.lower(), user["id"]),
+                        ).fetchone()
+                        dup_email = conn.execute(
+                            "SELECT id FROM users WHERE LOWER(email) = ? AND id != ?",
+                            (updated_email, user["id"]),
+                        ).fetchone()
+
+                        if dup_user:
+                            st.error(f"The username '{updated_username}' is already taken.")
+                        elif dup_email:
+                            st.error(
+                                f"The email '{updated_email}' is already linked to another account."
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE users SET username = ?, email = ? WHERE id = ?",
+                                (updated_username, updated_email, user["id"]),
+                            )
+                            st.session_state.user["username"] = updated_username
+                            st.session_state.user["email"] = updated_email
+                            st.rerun()
+
     with tab_password:
         with st.form("change_password_form"):
             current_pw = st.text_input("Current Password", type="password")
@@ -303,7 +343,6 @@ def edit_profile_dialog(user: dict):
                             )
                             st.success("Password updated successfully!")
 
-    # --- TAB 3: DELETE ACCOUNT ---
     with tab_danger:
         st.error(
             "⚠️ **Permanent Action**: Deleting your account will permanently erase your profile, "
@@ -343,254 +382,12 @@ def edit_profile_dialog(user: dict):
                         if not row or row["password_hash"] != hash_password(confirm_pw_del):
                             st.error("Incorrect password. Account was not deleted.")
                         else:
-                            # ON DELETE CASCADE automatically removes sessions, lists, and items
                             conn.execute("DELETE FROM users WHERE id = ?", (user["id"],))
                             if cookies.get("session_token"):
                                 cookies.remove("session_token")
                             st.session_state.clear()
                             st.rerun()
-
-def edit_profile_dialog(user: dict):
-    with st.form("edit_profile_form"):
-        updated_username = st.text_input("Username", value=user["username"]).strip()
-        updated_email = st.text_input("Email Address", value=user.get("email", "")).strip().lower()
-        
-        col1, col2 = st.columns(2)
-        with col1:
-            save_clicked = st.form_submit_button("Save Changes", type="primary", use_container_width=True)
-        with col2:
-            cancel_clicked = st.form_submit_button("Cancel", use_container_width=True)
-
-        if cancel_clicked:
-            st.rerun()
-
-        if save_clicked:
-            if not updated_username or not updated_email:
-                st.error("Both username and email are required.")
-            elif not is_valid_username(updated_username):
-                st.error("Username must be 3–30 characters using letters, numbers, dots, hyphens, or underscores.")
-            elif not is_valid_email(updated_email):
-                st.error("Please enter a valid email address (e.g., name@example.com).")
-            else:
-                with get_conn() as conn:
-                    # Check if another user already owns the new username or email
-                    dup_user = conn.execute(
-                        "SELECT id FROM users WHERE LOWER(username) = ? AND id != ?",
-                        (updated_username.lower(), user["id"]),
-                    ).fetchone()
-                    dup_email = conn.execute(
-                        "SELECT id FROM users WHERE LOWER(email) = ? AND id != ?",
-                        (updated_email, user["id"]),
-                    ).fetchone()
-
-                    if dup_user:
-                        st.error(f"The username '{updated_username}' is already taken.")
-                    elif dup_email:
-                        st.error(f"The email '{updated_email}' is already linked to another account.")
-                    else:
-                        conn.execute(
-                            "UPDATE users SET username = ?, email = ? WHERE id = ?",
-                            (updated_username, updated_email, user["id"]),
-                        )
-                        # Sync updated values into active session state
-                        st.session_state.user["username"] = updated_username
-                        st.session_state.user["email"] = updated_email
-                        st.rerun()
-
-    st.warning(f"Are you sure you want to delete **{list_name}** and all its items? This cannot be undone.")
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("Yes, Delete", type="primary", use_container_width=True):
-            with get_conn() as conn:
-                conn.execute("DELETE FROM lists WHERE id = ?", (list_id,))
-            st.rerun()
-    with col2:
-        if st.button("Cancel", use_container_width=True):
-            st.rerun()
-
 # --- UI: DASHBOARD ---
-def render_dashboard(user):
-    # Sidebar Header & Create List
-            with st.sidebar:
-        st.subheader(f"👤 {user['username']}")
-        if user.get("email"):
-            st.caption(f"✉️ {user['email']}")
-
-        prof_col1, prof_col2 = st.columns(2)
-        with prof_col1:
-            if st.button("Edit Profile", use_container_width=True):
-                edit_profile_dialog(user)
-        with prof_col2:
-            if st.button("Log Out", use_container_width=True):
-                logout()
-        st.divider()
-
-
-        st.markdown("### ➕ New List")
-        with st.form("new_list_form", clear_on_submit=True):
-            list_name = st.text_input("List Name", placeholder="e.g., Groceries, Work").strip()
-            if st.form_submit_button("Create List", use_container_width=True):
-                if not list_name:
-                    st.error("List name cannot be empty.")
-                else:
-                    with get_conn() as conn:
-                        conn.execute(
-                            "INSERT INTO lists (user_id, name) VALUES (?, ?)",
-                            (user["id"], list_name),
-                        )
-                    st.rerun()
-
-    st.title("📋 My Lists Dashboard")
-
-    # Fetch all lists along with open (uncompleted) item counts
-    with get_conn() as conn:
-        lists = conn.execute(
-            """
-            SELECT l.id, l.name,
-                   COUNT(CASE WHEN i.completed = 0 THEN 1 END) AS open_count,
-                   COUNT(i.id) AS total_count
-            FROM lists l
-            LEFT JOIN items i ON l.id = i.list_id
-            WHERE l.user_id = ?
-            GROUP BY l.id
-            ORDER BY l.id DESC
-            """,
-            (user["id"],),
-        ).fetchall()
-
-    if not lists:
-        st.info("You don't have any lists yet. Create one in the sidebar to get started!")
-        return
-
-    # Display all lists on the dashboard in a 2-column grid
-    cols = st.columns(2)
-    for idx, lst in enumerate(lists):
-        list_id = lst["id"]
-        with cols[idx % 2]:
-            with st.container(border=True):
-                # Header Row: List Title + Open Item Badge + Rename/Delete Controls
-                top_col1, top_col2, top_col3 = st.columns([6, 1, 1])
-                with top_col1:
-                    st.subheader(f"{lst['name']}")
-                    st.caption(f"**{lst['open_count']}** open of {lst['total_count']} total items")
-                with top_col2:
-                    if st.button("✏️", key=f"rename_btn_{list_id}", help="Rename list"):
-                        st.session_state[f"renaming_{list_id}"] = not st.session_state.get(f"renaming_{list_id}", False)
-                with top_col3:
-                    if st.button("🗑️", key=f"del_btn_{list_id}", help="Delete list"):
-                        confirm_delete_dialog(list_id, lst["name"])
-
-                # Inline Rename Form
-                
-                if st.session_state.get(f"renaming_{list_id}", False):
-                    with st.form(f"rename_form_{list_id}"):
-                        new_name = st.text_input("New list name", value=lst["name"]).strip()
-                        r_col1, r_col2 = st.columns(2)
-                        with r_col1:
-                            if st.form_submit_button("Save Name", use_container_width=True):
-                                if new_name:
-                                    with get_conn() as conn:
-                                        conn.execute(
-                                            "UPDATE lists SET name = ? WHERE id = ?",
-                                            (new_name, list_id),
-                                        )
-                                    st.session_state[f"renaming_{list_id}"] = False
-                                    st.rerun()
-                                else:
-                                    st.error("Name cannot be empty.")
-                        with r_col2:
-                            if st.form_submit_button("Cancel", use_container_width=True):
-                                st.session_state[f"renaming_{list_id}"] = False
-                                st.rerun()
-
-                st.divider()
-
-                # Add New Item Form
-                with st.form(f"add_item_form_{list_id}", clear_on_submit=True):
-                    add_c1, add_c2 = st.columns([4, 1])
-                    with add_c1:
-                        item_text = st.text_input(
-                            "New item",
-                            placeholder="Add a task...",
-                            label_visibility="collapsed",
-                        ).strip()
-                    with add_c2:
-                        if st.form_submit_button("Add", use_container_width=True):
-                            if item_text:
-                                with get_conn() as conn:
-                                    conn.execute(
-                                        "INSERT INTO items (list_id, text, completed) VALUES (?, ?, 0)",
-                                        (list_id, item_text),
-                                    )
-                                st.rerun()
-
-                # Fetch & Render Items
-                with get_conn() as conn:
-                    items = conn.execute(
-                        "SELECT id, text, completed FROM items WHERE list_id = ? ORDER BY completed ASC, id DESC",
-                        (list_id,),
-                    ).fetchall()
-
-                for item in items:
-                    item_id = item["id"]
-                    is_editing = st.session_state.get(f"editing_item_{item_id}", False)
-
-                    if is_editing:
-                        with st.form(f"edit_item_form_{item_id}"):
-                            edited_text = st.text_input(
-                                "Edit task",
-                                value=item["text"],
-                                label_visibility="collapsed",
-                            ).strip()
-                            ec1, ec2 = st.columns(2)
-                            with ec1:
-                                if st.form_submit_button("Save", use_container_width=True):
-                                    if edited_text:
-                                        with get_conn() as conn:
-                                            conn.execute(
-                                                "UPDATE items SET text = ? WHERE id = ?",
-                                                (edited_text, item_id),
-                                            )
-                                        st.session_state[f"editing_item_{item_id}"] = False
-                                        st.rerun()
-                            with ec2:
-                                if st.form_submit_button("Cancel", use_container_width=True):
-                                    st.session_state[f"editing_item_{item_id}"] = False
-                                    st.rerun()
-                    else:
-                        ic1, ic2, ic3 = st.columns([7, 1, 1])
-                        with ic1:
-                            label = f"~~{item['text']}~~" if item["completed"] else item["text"]
-                            checked = st.checkbox(
-                                label,
-                                value=bool(item["completed"]),
-                                key=f"chk_{item_id}",
-                            )
-                            if checked != bool(item["completed"]):
-                                with get_conn() as conn:
-                                    conn.execute(
-                                        "UPDATE items SET completed = ? WHERE id = ?",
-                                        (int(checked), item_id),
-                                    )
-                                st.rerun()
-                        with ic2:
-                            if st.button("✏️", key=f"edit_item_btn_{item_id}", help="Edit item"):
-                                st.session_state[f"editing_item_{item_id}"] = True
-                                st.rerun()
-                        with ic3:
-                            if st.button("✕", key=f"del_item_btn_{item_id}", help="Delete item"):
-                                with get_conn() as conn:
-                                    conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
-                                st.rerun()
-
-
-# --- APP ENTRYPOINT ---
-current_user = get_current_user()
-if current_user:
-    render_dashboard(current_user)
-else:
-    render_auth()
-    # --- UI: DASHBOARD ---
 def render_dashboard(user: dict):
     with st.sidebar:
         st.subheader(f"👤 {user['username']}")
@@ -814,4 +611,3 @@ def render_dashboard(user: dict):
                                     value=current_due,
                                     format="YYYY-MM-DD",
                                 )
-
