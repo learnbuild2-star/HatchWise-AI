@@ -220,10 +220,6 @@ def render_auth():
 # --- UI: DELETE CONFIRMATION DIALOG ---
 @st.dialog("Confirm List Deletion")
 def confirm_delete_dialog(list_id: int, list_name: str):
-    
-    # --- UI: EDIT PROFILE DIALOG ---
-@st.dialog("Edit Profile")
-
 # --- UI: EDIT PROFILE DIALOG ---
 @st.dialog("Account & Profile Settings")
 def edit_profile_dialog(user: dict):
