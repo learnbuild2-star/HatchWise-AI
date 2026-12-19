@@ -234,8 +234,10 @@ def confirm_delete_dialog(list_id: int, list_name: str):
 # --- UI: DASHBOARD ---
 def render_dashboard(user):
     # Sidebar Header & Create List
-    with st.sidebar:
+        with st.sidebar:
         st.subheader(f"👤 {user['username']}")
+        if user.get("email"):
+            st.caption(f"✉️ {user['email']}")
         if st.button("Log Out", use_container_width=True):
             logout()
         st.divider()
