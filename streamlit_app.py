@@ -220,12 +220,23 @@ def render_auth():
 # --- UI: DELETE CONFIRMATION DIALOG ---
 @st.dialog("Confirm List Deletion")
 def confirm_delete_dialog(list_id: int, list_name: str):
+    st.warning(f"Are you sure you want to delete **{list_name}** and all its items? This cannot be undone.")
+    col1, col2 = st.columns(2)
+    with col1:
+        if st.button("Yes, Delete", type="primary", use_container_width=True):
+            with get_conn() as conn:
+                conn.execute("DELETE FROM lists WHERE id = ?", (list_id,))
+            st.rerun()
+    with col2:
+        if st.button("Cancel", use_container_width=True):
+            st.rerun()
+
+
 # --- UI: EDIT PROFILE DIALOG ---
 @st.dialog("Account & Profile Settings")
 def edit_profile_dialog(user: dict):
-    tab_profile, tab_password, tab_danger = st.tabs(
-        ["Profile Info", "Change Password", "Delete Account"]
-    )
+    # ... rest of your edit_profile_dialog code ...
+
 
     # --- TAB 1: PROFILE INFO ---
     with tab_profile:
