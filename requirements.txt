@@ -3,3 +3,5 @@ sqlalchemy
 psycopg2-binary
 bcrypt==4.0.1
 python-dotenv
+streamlit
+streamlit-cookies-controller
