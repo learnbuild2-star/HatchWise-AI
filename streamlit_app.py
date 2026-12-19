@@ -1,176 +1,251 @@
-import os
-import bcrypt
 import streamlit as st
-from sqlalchemy import create_engine, Column, Integer, String, Boolean, ForeignKey
-from sqlalchemy.orm import sessionmaker, declarative_base, relationship
-from sqlalchemy.pool import NullPool
-from dotenv import load_dotenv
+import sqlite3
+import hashlib
+import uuid
+from datetime import datetime, timedelta
+from streamlit_cookies_controller import CookieController
 
-load_dotenv()
+st.set_page_config(page_title="TaskFlow", page_icon="✅", layout="wide")
 
-# 1. Database Connection (Reads from Streamlit Secrets or local .env)
-DATABASE_URL = st.secrets.get("DATABASE_URL", os.getenv("DATABASE_URL", "sqlite:///./todo.db"))
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+DB_NAME = "todo_app.db"
+SESSION_DAYS = 7
 
-@st.cache_resource
-def get_engine():
-    if DATABASE_URL.startswith("sqlite"):
-        return create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
-    return create_engine(
-        DATABASE_URL,
-        poolclass=NullPool,
-        connect_args={"sslmode": "require"},
-    )
+# Initialize Cookie Controller for persistent sessions
+cookies = CookieController()
 
-engine = get_engine()
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
+# --- DATABASE SETUP ---
+def get_conn():
+    conn = sqlite3.connect(DB_NAME, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
 
-# 2. Models (Compatible with your existing Supabase tables)
-class User(Base):
-    __tablename__ = "users"
-    id = Column(Integer, primary_key=True, index=True)
-    email = Column(String, unique=True, index=True, nullable=False)
-    hashed_password = Column(String, nullable=False)
-    lists = relationship("TodoList", back_populates="owner", cascade="all, delete-orphan")
+def init_db():
+    with get_conn() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS lists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                list_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                completed INTEGER DEFAULT 0,
+                FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
+            );
+        """)
 
-class TodoList(Base):
-    __tablename__ = "lists"
-    id = Column(Integer, primary_key=True, index=True)
-    name = Column(String, nullable=False)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    owner = relationship("User", back_populates="lists")
-    items = relationship("TodoItem", back_populates="todo_list", cascade="all, delete-orphan")
+init_db()
 
-class TodoItem(Base):
-    __tablename__ = "items"
-    id = Column(Integer, primary_key=True, index=True)
-    content = Column(String, nullable=False)
-    is_done = Column(Boolean, default=False, nullable=False)
-    list_id = Column(Integer, ForeignKey("lists.id"), nullable=False)
-    todo_list = relationship("TodoList", back_populates="items")
-
-Base.metadata.create_all(bind=engine)
-
-# 3. Password Helpers
+# --- AUTH & SESSION HELPERS ---
 def hash_password(password: str) -> str:
-    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
 
-def verify_password(password: str, hashed: str) -> bool:
-    return bcrypt.checkpw(password.encode("utf-8"), hashed.encode("utf-8"))
+def create_session(user_id: int) -> str:
+    token = str(uuid.uuid4())
+    expires_at = (datetime.utcnow() + timedelta(days=SESSION_DAYS)).isoformat()
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)",
+            (token, user_id, expires_at),
+        )
+    cookies.set("session_token", token, max_age=SESSION_DAYS * 86400)
+    return token
 
-# 4. UI & App Logic
-st.set_page_config(page_title="ATF To-Do", page_icon="✅", layout="wide")
+def get_current_user():
+    # 1. Check Streamlit session state first
+    if "user" in st.session_state and st.session_state.user:
+        return st.session_state.user
 
-if "user_id" not in st.session_state:
-    st.session_state.user_id = None
+    # 2. Fall back to browser cookie across page refreshes
+    token = cookies.get("session_token")
+    if not token:
+        return None
 
-db = SessionLocal()
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT u.id, u.username, s.expires_at
+            FROM sessions s
+            JOIN users u ON s.user_id = u.id
+            WHERE s.token = ?
+            """,
+            (token,),
+        ).fetchone()
 
-try:
-    # --- Login / Signup View ---
-    if not st.session_state.user_id:
-        st.title("ATF To-Do")
-        tab_login, tab_signup = st.tabs(["Log In", "Sign Up"])
+        if not row:
+            return None
 
-        with tab_login:
-            with st.form("login_form"):
-                email = st.text_input("Email").strip().lower()
-                password = st.text_input("Password", type="password")
-                if st.form_submit_button("Log In", use_container_width=True):
-                    user = db.query(User).filter(User.email == email).first()
-                    if user and verify_password(password, user.hashed_password):
-                        st.session_state.user_id = user.id
-                        st.rerun()
+        # Check expiration
+        if datetime.fromisoformat(row["expires_at"]) < datetime.utcnow():
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            cookies.remove("session_token")
+            return None
+
+        user = {"id": row["id"], "username": row["username"]}
+        st.session_state.user = user
+        return user
+
+def logout():
+    token = cookies.get("session_token")
+    if token:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        cookies.remove("session_token")
+    st.session_state.clear()
+    st.rerun()
+
+# --- UI: AUTHENTICATION PAGE ---
+def render_auth():
+    st.title("✅ TaskFlow")
+    tab_login, tab_signup = st.tabs(["Log In", "Sign Up"])
+
+    with tab_login:
+        with st.form("login_form"):
+            username = st.text_input("Username").strip()
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Log In", use_container_width=True)
+
+            if submitted:
+                if not username or not password:
+                    st.error("Please fill in both username and password.")
+                else:
+                    with get_conn() as conn:
+                        user = conn.execute(
+                            "SELECT id, username, password_hash FROM users WHERE username = ?",
+                            (username,),
+                        ).fetchone()
+
+                    if not user or user["password_hash"] != hash_password(password):
+                        st.error("Invalid username or password.")
                     else:
-                        st.error("Invalid email or password.")
-
-        with tab_signup:
-            with st.form("signup_form"):
-                new_email = st.text_input("Email").strip().lower()
-                new_password = st.text_input("Password", type="password")
-                if st.form_submit_button("Create Account", use_container_width=True):
-                    if not new_email or not new_password:
-                        st.error("Please enter both email and password.")
-                    elif db.query(User).filter(User.email == new_email).first():
-                        st.error("Email already registered.")
-                    else:
-                        user = User(email=new_email, hashed_password=hash_password(new_password))
-                        db.add(user)
-                        db.commit()
-                        db.refresh(user)
-                        st.session_state.user_id = user.id
+                        create_session(user["id"])
+                        st.session_state.user = {"id": user["id"], "username": user["username"]}
                         st.rerun()
 
-    # --- Dashboard View ---
-    else:
-        user = db.query(User).filter(User.id == st.session_state.user_id).first()
-        if not user:
-            st.session_state.user_id = None
+    with tab_signup:
+        with st.form("signup_form"):
+            new_user = st.text_input("Choose a Username").strip()
+            new_pass = st.text_input("Choose a Password", type="password")
+            confirm_pass = st.text_input("Confirm Password", type="password")
+            submitted = st.form_submit_button("Create Account", use_container_width=True)
+
+            if submitted:
+                if not new_user or not new_pass or not confirm_pass:
+                    st.error("All fields are required.")
+                elif new_pass != confirm_pass:
+                    st.error("Passwords do not match.")
+                else:
+                    try:
+                        with get_conn() as conn:
+                            cur = conn.execute(
+                                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                                (new_user, hash_password(new_pass)),
+                            )
+                            user_id = cur.lastrowid
+                        create_session(user_id)
+                        st.session_state.user = {"id": user_id, "username": new_user}
+                        st.rerun()
+                    except sqlite3.IntegrityError:
+                        st.error(f"The username '{new_user}' is already taken. Please choose another.")
+
+# --- UI: DELETE CONFIRMATION DIALOG ---
+@st.dialog("Confirm List Deletion")
+def confirm_delete_dialog(list_id: int, list_name: str):
+    st.warning(f"Are you sure you want to delete **{list_name}** and all its items? This cannot be undone.")
+    col1, col2 = st.columns(2)
+    with col1:
+        if st.button("Yes, Delete", type="primary", use_container_width=True):
+            with get_conn() as conn:
+                conn.execute("DELETE FROM lists WHERE id = ?", (list_id,))
+            st.rerun()
+    with col2:
+        if st.button("Cancel", use_container_width=True):
             st.rerun()
 
-        with st.sidebar:
-            st.write(f"Signed in as **{user.email}**")
-            if st.button("Log Out", use_container_width=True):
-                st.session_state.user_id = None
-                st.rerun()
+# --- UI: DASHBOARD ---
+def render_dashboard(user):
+    # Sidebar Header & Create List
+    with st.sidebar:
+        st.subheader(f"👤 {user['username']}")
+        if st.button("Log Out", use_container_width=True):
+            logout()
+        st.divider()
 
-            st.divider()
-            st.subheader("My Lists")
-
-            with st.form("new_list_form", clear_on_submit=True):
-                list_name = st.text_input("New list name", label_visibility="collapsed", placeholder="New list...")
-                if st.form_submit_button("Add List", use_container_width=True) and list_name.strip():
-                    new_lst = TodoList(name=list_name.strip(), user_id=user.id)
-                    db.add(new_lst)
-                    db.commit()
+        st.markdown("### ➕ New List")
+        with st.form("new_list_form", clear_on_submit=True):
+            list_name = st.text_input("List Name", placeholder="e.g., Groceries, Work").strip()
+            if st.form_submit_button("Create List", use_container_width=True):
+                if not list_name:
+                    st.error("List name cannot be empty.")
+                else:
+                    with get_conn() as conn:
+                        conn.execute(
+                            "INSERT INTO lists (user_id, name) VALUES (?, ?)",
+                            (user["id"], list_name),
+                        )
                     st.rerun()
 
-            lists = db.query(TodoList).filter(TodoList.user_id == user.id).all()
-            selected_list = None
-            if lists:
-                list_options = {lst.id: lst.name for lst in lists}
-                selected_id = st.radio(
-                    "Select a list",
-                    options=list(list_options.keys()),
-                    format_func=lambda x: list_options[x],
-                    label_visibility="collapsed",
-                )
-                selected_list = next((l for l in lists if l.id == selected_id), None)
+    st.title("📋 My Lists Dashboard")
 
-        if not selected_list:
-            st.info("Create a list in the sidebar to get started.")
-        else:
-            col_title, col_del = st.columns([5, 1])
-            col_title.header(selected_list.name)
-            if col_del.button("Delete List", type="secondary"):
-                db.delete(selected_list)
-                db.commit()
-                st.rerun()
+    # Fetch all lists along with open (uncompleted) item counts
+    with get_conn() as conn:
+        lists = conn.execute(
+            """
+            SELECT l.id, l.name,
+                   COUNT(CASE WHEN i.completed = 0 THEN 1 END) AS open_count,
+                   COUNT(i.id) AS total_count
+            FROM lists l
+            LEFT JOIN items i ON l.id = i.list_id
+            WHERE l.user_id = ?
+            GROUP BY l.id
+            ORDER BY l.id DESC
+            """,
+            (user["id"],),
+        ).fetchall()
 
-            with st.form("add_item_form", clear_on_submit=True):
-                c1, c2 = st.columns([5, 1])
-                item_text = c1.text_input("New task", label_visibility="collapsed", placeholder="Add a task...")
-                if c2.form_submit_button("Add Item", use_container_width=True) and item_text.strip():
-                    db.add(TodoItem(content=item_text.strip(), list_id=selected_list.id))
-                    db.commit()
-                    st.rerun()
+    if not lists:
+        st.info("You don't have any lists yet. Create one in the sidebar to get started!")
+        return
 
-            items = sorted(selected_list.items, key=lambda i: (i.is_done, i.id))
-            for item in items:
-                c_chk, c_txt, c_rm = st.columns([0.5, 8, 1])
-                checked = c_chk.checkbox("Done", value=item.is_done, key=f"chk_{item.id}", label_visibility="collapsed")
-                if checked != item.is_done:
-                    item.is_done = checked
-                    db.commit()
-                    st.rerun()
+    # Display all lists on the dashboard in a 2-column grid
+    cols = st.columns(2)
+    for idx, lst in enumerate(lists):
+        list_id = lst["id"]
+        with cols[idx % 2]:
+            with st.container(border=True):
+                # Header Row: List Title + Open Item Badge + Rename/Delete Controls
+                top_col1, top_col2, top_col3 = st.columns([6, 1, 1])
+                with top_col1:
+                    st.subheader(f"{lst['name']}")
+                    st.caption(f"**{lst['open_count']}** open of {lst['total_count']} total items")
+                with top_col2:
+                    if st.button("✏️", key=f"rename_btn_{list_id}", help="Rename list"):
+                        st.session_state[f"renaming_{list_id}"] = not st.session_state.get(f"renaming_{list_id}", False)
+                with top_col3:
+                    if st.button("🗑️", key=f"del_btn_{list_id}", help="Delete list"):
+                        confirm_delete_dialog(list_id, lst["name"])
 
-                c_txt.markdown(f"~~{item.content}~~" if item.is_done else item.content)
-
-                if c_rm.button("✕", key=f"del_{item.id}"):
-                    db.delete(item)
-                    db.commit()
-                    st.rerun()
-finally:
-    db.close()
+                # Inline Rename Form
+                if st.session_state.get(f"renaming_{list_id}", False):
+                    with st.form(f"rename_form_{list_id}"):
+                        new_name = st.text_input("New list name", value=lst["name"]).strip()
+                        r_col1, r_col2 = st.columns(2)
+                        with r_col1:
+                            if st.form_submit_button("Save Name", use_container_width=True):
+                                if new_name:
+                                    with get_conn() as conn:
