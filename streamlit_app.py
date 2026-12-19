@@ -584,83 +584,86 @@ def render_dashboard(user: dict):
                 if not filtered_items and items:
                     st.caption("No tasks in this list match your active filters.")
 
-                for item in filtered_items:
-                    item_id = item["id"]
-                    is_editing = st.session_state.get(f"editing_item_{item_id}", False)
+                                for item in filtered_items:
+                    render_item_row(item, today_str)
 
-                                        if is_editing:
-                        with st.form(f"edit_item_form_{item_id}"):
-                            edited_text = st.text_input(
-                                "Edit task",
-                                value=item["text"],
-                                label_visibility="collapsed",
-                            ).strip()
-                            ed_c1, ed_c2 = st.columns(2)
-                            with ed_c1:
-                                edited_priority = st.selectbox(
-                                    "Priority",
-                                    options=["High", "Medium", "Low"],
-                                    index=["High", "Medium", "Low"].index(item["priority"]),
-                                )
-                            with ed_c2:
-                                current_due = (
-                                    date.fromisoformat(item["due_date"]) if item["due_date"] else None
-                                )
-                                edited_due = st.date_input(
-                                    "Due Date",
-                                    value=current_due,
-                                    format="YYYY-MM-DD",
-                                )
-                            ec1, ec2 = st.columns(2)
-                            with ec1:
-                                if st.form_submit_button("Save", use_container_width=True):
-                                    if edited_text:
-                                        new_due_val = edited_due.isoformat() if edited_due else None
-                                        with get_conn() as conn:
-                                            conn.execute(
-                                                "UPDATE items SET text = ?, priority = ?, due_date = ? WHERE id = ?",
-                                                (edited_text, edited_priority, new_due_val, item_id),
-                                            )
-                                        st.session_state[f"editing_item_{item_id}"] = False
-                                        st.rerun()
-                            with ec2:
-                                if st.form_submit_button("Cancel", use_container_width=True):
-                                    st.session_state[f"editing_item_{item_id}"] = False
-                                    st.rerun()
-                    else:
-                        ic1, ic2, ic3 = st.columns([7, 1, 1])
-                        with ic1:
-                            label = f"~~{item['text']}~~" if item["completed"] else item["text"]
-                            checked = st.checkbox(label, value=bool(item["completed"]), key=f"chk_{item_id}")
-                            if checked != bool(item["completed"]):
-                                with get_conn() as conn:
-                                    conn.execute(
-                                        "UPDATE items SET completed = ? WHERE id = ?",
-                                        (int(checked), item_id),
-                                    )
-                                st.rerun()
 
-                            badge = PRIORITY_BADGES.get(item["priority"], "🟡 Medium")
-                            if item["due_date"]:
-                                if not item["completed"] and item["due_date"] < today_str:
-                                    due_label = f" · :red[**Overdue ({item['due_date']})**]"
-                                elif not item["completed"] and item["due_date"] == today_str:
-                                    due_label = " · :orange[**Due Today**]"
-                                else:
-                                    due_label = f" · 📅 {item['due_date']}"
-                            else:
-                                due_label = ""
-                            st.caption(f"{badge}{due_label}")
+# --- HELPER: SINGLE TASK ROW ---
+def render_item_row(item, today_str: str):
+    item_id = item["id"]
+    is_editing = st.session_state.get(f"editing_item_{item_id}", False)
 
-                        with ic2:
-                            if st.button("✏️", key=f"edit_item_btn_{item_id}", help="Edit item"):
-                                st.session_state[f"editing_item_{item_id}"] = True
-                                st.rerun()
-                        with ic3:
-                            if st.button("✕", key=f"del_item_btn_{item_id}", help="Delete item"):
-                                with get_conn() as conn:
-                                    conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
-                                st.rerun()
+    if is_editing:
+        with st.form(f"edit_item_form_{item_id}"):
+            edited_text = st.text_input(
+                "Edit task",
+                value=item["text"],
+                label_visibility="collapsed",
+            ).strip()
+            ed_c1, ed_c2 = st.columns(2)
+            with ed_c1:
+                edited_priority = st.selectbox(
+                    "Priority",
+                    options=["High", "Medium", "Low"],
+                    index=["High", "Medium", "Low"].index(item["priority"]),
+                )
+            with ed_c2:
+                current_due = date.fromisoformat(item["due_date"]) if item["due_date"] else None
+                edited_due = st.date_input(
+                    "Due Date",
+                    value=current_due,
+                    format="YYYY-MM-DD",
+                )
+            ec1, ec2 = st.columns(2)
+            with ec1:
+                if st.form_submit_button("Save", use_container_width=True):
+                    if edited_text:
+                        new_due_val = edited_due.isoformat() if edited_due else None
+                        with get_conn() as conn:
+                            conn.execute(
+                                "UPDATE items SET text = ?, priority = ?, due_date = ? WHERE id = ?",
+                                (edited_text, edited_priority, new_due_val, item_id),
+                            )
+                        st.session_state[f"editing_item_{item_id}"] = False
+                        st.rerun()
+            with ec2:
+                if st.form_submit_button("Cancel", use_container_width=True):
+                    st.session_state[f"editing_item_{item_id}"] = False
+                    st.rerun()
+    else:
+        ic1, ic2, ic3 = st.columns([7, 1, 1])
+        with ic1:
+            label = f"~~{item['text']}~~" if item["completed"] else item["text"]
+            checked = st.checkbox(label, value=bool(item["completed"]), key=f"chk_{item_id}")
+            if checked != bool(item["completed"]):
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE items SET completed = ? WHERE id = ?",
+                        (int(checked), item_id),
+                    )
+                st.rerun()
+
+            badge = PRIORITY_BADGES.get(item["priority"], "🟡 Medium")
+            if item["due_date"]:
+                if not item["completed"] and item["due_date"] < today_str:
+                    due_label = f" · :red[**Overdue ({item['due_date']})**]"
+                elif not item["completed"] and item["due_date"] == today_str:
+                    due_label = " · :orange[**Due Today**]"
+                else:
+                    due_label = f" · 📅 {item['due_date']}"
+            else:
+                due_label = ""
+            st.caption(f"{badge}{due_label}")
+
+        with ic2:
+            if st.button("✏️", key=f"edit_item_btn_{item_id}", help="Edit item"):
+                st.session_state[f"editing_item_{item_id}"] = True
+                st.rerun()
+        with ic3:
+            if st.button("✕", key=f"del_item_btn_{item_id}", help="Delete item"):
+                with get_conn() as conn:
+                    conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+                st.rerun()
 
 
 # --- APP ENTRYPOINT ---
