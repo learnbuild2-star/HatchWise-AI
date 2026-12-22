@@ -72,12 +72,14 @@ def init_db():
 
 
 init_db()
+seed_demo_account
 seed_demo_account()
 @st.cache_resource
 def seed_demo_account():
     demo_username = "judge_demo"
     demo_email = "judge@hatchwise.ai"
     demo_password_hash = hash_password("Demo1234!")
+    seed_demo_account()
 
     with get_conn() as conn:
         existing = run_query(
