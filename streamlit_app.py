@@ -78,7 +78,6 @@ def seed_demo_account():
     demo_email = "judge@hatchwise.ai"
 
     with get_conn() as conn:
-        existing = run_query(
             conn,
             "SELECT id FROM users WHERE LOWER(email) = ?",
             (demo_email,),
@@ -161,13 +160,11 @@ def seed_demo_account():
                 (l2, text, completed, priority, due_date),
             )
 
-
 init_db()
 seed_demo_account()
 # --- AUTH & VALIDATION HELPERS ---
 def hash_password(password: str) -> str:
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
-
 
 def is_valid_email(email: str) -> bool:
     return bool(re.match(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", email))
