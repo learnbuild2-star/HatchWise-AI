@@ -1,8 +1,12 @@
+import os
 import re
 import uuid
 import hashlib
 import sqlite3
-from datetime import datetime, timedelta, date
+from contextlib import contextmanager
+from datetime import datetime, timedelta, date, timezone
+import psycopg2
+import psycopg2.extras
 import streamlit as st
 from streamlit_cookies_controller import CookieController
 
@@ -10,6 +14,10 @@ st.set_page_config(page_title="HatchWise AI", page_icon="✅", layout="wide")
 
 DB_NAME = "todo_app.db"
 SESSION_DAYS = 7
+
+DEMO_USERNAME = "judge_demo"
+DEMO_EMAIL = "judge@hatchwise.ai"
+DEMO_PASSWORD = "Demo1234!"
 
 PRIORITY_BADGES = {
     "High": "🔴 High",
@@ -20,67 +28,210 @@ PRIORITY_BADGES = {
 cookies = CookieController()
 
 
-# --- DATABASE SETUP ---
-def get_conn():
-    conn = sqlite3.connect(DB_NAME, timeout=15.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+# --- DATABASE SETUP (SUPABASE POSTGRESQL + SQLITE FALLBACK) ---
+def get_database_url():
+    try:
+        if "DATABASE_URL" in st.secrets:
+            return st.secrets["DATABASE_URL"]
+    except Exception:
+        pass
+    return os.getenv("DATABASE_URL")
 
+
+DATABASE_URL = get_database_url()
+IS_POSTGRES = bool(DATABASE_URL and DATABASE_URL.startswith(("postgres://", "postgresql://")))
+
+
+def adapt_query(sql: str) -> str:
+    return sql.replace("?", "%s") if IS_POSTGRES else sql
+
+
+@contextmanager
+def get_conn():
+    if IS_POSTGRES:
+        conn = psycopg2.connect(
+            DATABASE_URL,
+            sslmode="require",
+            cursor_factory=psycopg2.extras.RealDictCursor,
+        )
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+    else:
+        conn = sqlite3.connect(DB_NAME, timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def run_query(conn, sql: str, params: tuple = ()):
+    cur = conn.cursor()
+    cur.execute(adapt_query(sql), params)
+    return cur
+
+
+# --- AUTH & VALIDATION HELPERS ---
+def hash_password(password: str) -> str:
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+def is_valid_email(email: str) -> bool:
+    return bool(re.match(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", email))
+
+
+def is_valid_username(username: str) -> bool:
+    return bool(re.match(r"^[a-zA-Z0-9_.-]{3,30}$", username))
+
+
+def create_session(user_id: int) -> str:
+    token = str(uuid.uuid4())
+    expires_at = (datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)).isoformat()
+    with get_conn() as conn:
+        run_query(
+            conn,
+            "INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)",
+            (token, user_id, expires_at),
+        )
+    cookies.set("session_token", token, max_age=SESSION_DAYS * 86400)
+    return token
+
+
+def get_current_user():
+    if "user" in st.session_state and st.session_state.user:
+        return st.session_state.user
+
+    token = cookies.get("session_token")
+    if not token:
+        return None
+
+    with get_conn() as conn:
+        row = run_query(
+            conn,
+            """
+            SELECT u.id, u.username, u.email, s.expires_at
+            FROM sessions s
+            JOIN users u ON s.user_id = u.id
+            WHERE s.token = ?
+            """,
+            (token,),
+        ).fetchone()
+
+        if not row:
+            return None
+
+        exp = datetime.fromisoformat(row["expires_at"])
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+
+        if exp < datetime.now(timezone.utc):
+            run_query(conn, "DELETE FROM sessions WHERE token = ?", (token,))
+            cookies.remove("session_token")
+            return None
+
+        user = {
+            "id": row["id"],
+            "username": row["username"],
+            "email": row["email"] or "",
+        }
+        st.session_state.user = user
+        return user
+
+
+def logout():
+    token = cookies.get("session_token")
+    if token:
+        with get_conn() as conn:
+            run_query(conn, "DELETE FROM sessions WHERE token = ?", (token,))
+        cookies.remove("session_token")
+    st.session_state.clear()
+    st.rerun()
+
+
+# --- INITIALIZE DATABASE & SEED DEMO ACCOUNT ---
+@st.cache_resource
 def init_db():
     with get_conn() as conn:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                email TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS sessions (
-                token TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                expires_at TEXT NOT NULL,
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS lists (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                name TEXT NOT NULL,
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS items (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                list_id INTEGER NOT NULL,
-                text TEXT NOT NULL,
-                completed INTEGER DEFAULT 0,
-                priority TEXT DEFAULT 'Medium',
-                due_date TEXT,
-                FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
-            );
-        """)
-        user_cols = [row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()]
-        if "email" not in user_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN email TEXT;")
-            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email);")
+        if IS_POSTGRES:
+            cur = conn.cursor()
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id SERIAL PRIMARY KEY,
+                    username TEXT UNIQUE NOT NULL,
+                    email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    expires_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS lists (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS items (
+                    id SERIAL PRIMARY KEY,
+                    list_id INTEGER NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+                    text TEXT NOT NULL,
+                    completed INTEGER DEFAULT 0,
+                    priority TEXT DEFAULT 'Medium',
+                    due_date TEXT
+                );
+            """)
+        else:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT UNIQUE NOT NULL,
+                    email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS lists (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    list_id INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    completed INTEGER DEFAULT 0,
+                    priority TEXT DEFAULT 'Medium',
+                    due_date TEXT,
+                    FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
+                );
+            """)
 
-        item_cols = [row["name"] for row in conn.execute("PRAGMA table_info(items)").fetchall()]
-        if "priority" not in item_cols:
-            conn.execute("ALTER TABLE items ADD COLUMN priority TEXT DEFAULT 'Medium';")
-        if "due_date" not in item_cols:
-            conn.execute("ALTER TABLE items ADD COLUMN due_date TEXT;")
 
-
-init_db()
-@st.cache_resource
 def seed_demo_account():
-    demo_username = "judge_demo"
-    demo_email = "judge@hatchwise.ai"
+    demo_password_hash = hash_password(DEMO_PASSWORD)
 
     with get_conn() as conn:
+        existing = run_query(
             conn,
             "SELECT id FROM users WHERE LOWER(email) = ?",
-            (demo_email,),
+            (DEMO_EMAIL,),
         ).fetchone()
 
         if existing:
@@ -90,14 +241,14 @@ def seed_demo_account():
             row = run_query(
                 conn,
                 "INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?) RETURNING id",
-                (demo_username, demo_email, demo_password_hash),
+                (DEMO_USERNAME, DEMO_EMAIL, demo_password_hash),
             ).fetchone()
             user_id = row["id"]
         else:
             cur = run_query(
                 conn,
                 "INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)",
-                (demo_username, demo_email, demo_password_hash),
+                (DEMO_USERNAME, DEMO_EMAIL, demo_password_hash),
             )
             user_id = cur.lastrowid
 
@@ -134,18 +285,18 @@ def seed_demo_account():
                 (l1, text, completed, priority, due_date),
             )
 
-        # List 2: Breeder Flock & Nutrition
+        # List 2: Sabon Gari Hatchery - Flock & Feed
         if IS_POSTGRES:
             l2 = run_query(
                 conn,
                 "INSERT INTO lists (user_id, name) VALUES (?, ?) RETURNING id",
-                (user_id, "Breeder Flock & Nutrition"),
+                (user_id, "Sabon Gari Hatchery - Flock & Feed"),
             ).fetchone()["id"]
         else:
             l2 = run_query(
                 conn,
                 "INSERT INTO lists (user_id, name) VALUES (?, ?)",
-                (user_id, "Breeder Flock & Nutrition"),
+                (user_id, "Sabon Gari Hatchery - Flock & Feed"),
             ).lastrowid
 
         list2_items = [
