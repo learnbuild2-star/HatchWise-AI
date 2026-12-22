@@ -72,6 +72,94 @@ def init_db():
 
 
 init_db()
+def seed_demo_account():
+    demo_username = "judge_demo"
+    demo_email = "judge@hatchwise.ai"
+    demo_password_hash = hash_password("Demo1234!")
+
+    with get_conn() as conn:
+        existing = run_query(
+            conn,
+            "SELECT id FROM users WHERE LOWER(email) = ?",
+            (demo_email,),
+        ).fetchone()
+
+        if existing:
+            return  # Already seeded
+
+        if IS_POSTGRES:
+            row = run_query(
+                conn,
+                "INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?) RETURNING id",
+                (demo_username, demo_email, demo_password_hash),
+            ).fetchone()
+            user_id = row["id"]
+        else:
+            cur = run_query(
+                conn,
+                "INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)",
+                (demo_username, demo_email, demo_password_hash),
+            )
+            user_id = cur.lastrowid
+
+        today = date.today()
+        yesterday_str = (today - timedelta(days=1)).isoformat()
+        today_str = today.isoformat()
+        next_week_str = (today + timedelta(days=5)).isoformat()
+
+        # List 1: Sabon Gari Hatchery Field Audit
+        if IS_POSTGRES:
+            l1 = run_query(
+                conn,
+                "INSERT INTO lists (user_id, name) VALUES (?, ?) RETURNING id",
+                (user_id, "Sabon Gari Hatchery Audit"),
+            ).fetchone()["id"]
+        else:
+            l1 = run_query(
+                conn,
+                "INSERT INTO lists (user_id, name) VALUES (?, ?)",
+                (user_id, "Sabon Gari Hatchery Audit"),
+            ).lastrowid
+
+        list1_items = [
+            ("Check backup generator fuel & inverter switchover time", 0, "High", yesterday_str),
+            ("Candle Batch #14 eggs (Day 18 transfer to hatcher)", 0, "High", today_str),
+            ("Log ambient storage room humidity & temperature", 0, "Medium", next_week_str),
+            ("Calibrate digital hygrometer against wet-bulb thermometer", 1, "High", yesterday_str),
+            ("Disinfect setter trays before loading new breeder batch", 1, "Low", None),
+        ]
+        for text, completed, priority, due_date in list1_items:
+            run_query(
+                conn,
+                "INSERT INTO items (list_id, text, completed, priority, due_date) VALUES (?, ?, ?, ?, ?)",
+                (l1, text, completed, priority, due_date),
+            )
+
+        # List 2: Breeder Flock & Nutrition Checklist
+        if IS_POSTGRES:
+            l2 = run_query(
+                conn,
+                "INSERT INTO lists (user_id, name) VALUES (?, ?) RETURNING id",
+                (user_id, "Breeder Flock & Nutrition"),
+            ).fetchone()["id"]
+        else:
+            l2 = run_query(
+                conn,
+                "INSERT INTO lists (user_id, name) VALUES (?, ?)",
+                (user_id, "Breeder Flock & Nutrition"),
+            ).lastrowid
+
+        list2_items = [
+            ("Add Vitamin E + Selenium premix to breeder mash", 0, "High", today_str),
+            ("Verify 1:10 rooster-to-hen ratio in Pen B", 0, "Medium", None),
+            ("Inspect borehole water filter & drinker lines", 1, "Medium", yesterday_str),
+        ]
+        for text, completed, priority, due_date in list2_items:
+            run_query(
+                conn,
+                "INSERT INTO items (list_id, text, completed, priority, due_date) VALUES (?, ?, ?, ?, ?)",
+                (l2, text, completed, priority, due_date),
+            )
 
 
 # --- AUTH & VALIDATION HELPERS ---
