@@ -77,7 +77,6 @@ def seed_demo_account():
     demo_username = "judge_demo"
     demo_email = "judge@hatchwise.ai"
     demo_password_hash = hash_password("Demo1234!")
-    seed_demo_account()
 
     with get_conn() as conn:
         existing = run_query(
@@ -162,6 +161,8 @@ def seed_demo_account():
                 "INSERT INTO items (list_id, text, completed, priority, due_date) VALUES (?, ?, ?, ?, ?)",
                 (l2, text, completed, priority, due_date),
             )
+
+
 init_db()
 seed_demo_account()
 
