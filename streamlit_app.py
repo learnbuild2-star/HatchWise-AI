@@ -72,6 +72,7 @@ def init_db():
 
 
 init_db()
+seed_demo_account()
 def seed_demo_account():
     demo_username = "judge_demo"
     demo_email = "judge@hatchwise.ai"
