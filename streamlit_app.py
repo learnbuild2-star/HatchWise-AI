@@ -73,6 +73,7 @@ def init_db():
 
 init_db()
 seed_demo_account()
+@st.cache_resource
 def seed_demo_account():
     demo_username = "judge_demo"
     demo_email = "judge@hatchwise.ai"
@@ -86,7 +87,7 @@ def seed_demo_account():
         ).fetchone()
 
         if existing:
-            return  # Already seeded
+            return
 
         if IS_POSTGRES:
             row = run_query(
@@ -108,18 +109,18 @@ def seed_demo_account():
         today_str = today.isoformat()
         next_week_str = (today + timedelta(days=5)).isoformat()
 
-        # List 1: Sabon Gari Hatchery Field Audit
+        # List 1: Sabon Gari Hatchery
         if IS_POSTGRES:
             l1 = run_query(
                 conn,
                 "INSERT INTO lists (user_id, name) VALUES (?, ?) RETURNING id",
-                (user_id, "Sabon Gari Hatchery Audit"),
+                (user_id, "Sabon Gari Hatchery"),
             ).fetchone()["id"]
         else:
             l1 = run_query(
                 conn,
                 "INSERT INTO lists (user_id, name) VALUES (?, ?)",
-                (user_id, "Sabon Gari Hatchery Audit"),
+                (user_id, "Sabon Gari Hatchery"),
             ).lastrowid
 
         list1_items = [
@@ -136,7 +137,7 @@ def seed_demo_account():
                 (l1, text, completed, priority, due_date),
             )
 
-        # List 2: Breeder Flock & Nutrition Checklist
+        # List 2: Breeder Flock & Nutrition
         if IS_POSTGRES:
             l2 = run_query(
                 conn,
@@ -161,7 +162,6 @@ def seed_demo_account():
                 "INSERT INTO items (list_id, text, completed, priority, due_date) VALUES (?, ?, ?, ?, ?)",
                 (l2, text, completed, priority, due_date),
             )
-
 
 # --- AUTH & VALIDATION HELPERS ---
 def hash_password(password: str) -> str:
