@@ -72,7 +72,6 @@ def init_db():
 
 
 init_db()
-seed_demo_account()
 @st.cache_resource
 def seed_demo_account():
     demo_username = "judge_demo"
