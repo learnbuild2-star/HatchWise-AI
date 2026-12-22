@@ -76,7 +76,6 @@ init_db()
 def seed_demo_account():
     demo_username = "judge_demo"
     demo_email = "judge@hatchwise.ai"
-    demo_password_hash = hash_password("Demo1234!")
 
     with get_conn() as conn:
         existing = run_query(
@@ -165,7 +164,6 @@ def seed_demo_account():
 
 init_db()
 seed_demo_account()
-
 # --- AUTH & VALIDATION HELPERS ---
 def hash_password(password: str) -> str:
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
