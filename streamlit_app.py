@@ -1,23 +1,17 @@
 import os
 import re
 import uuid
-import hashlib
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, date, timezone
-import psycopg2
-import psycopg2.extras
+import bcrypt
 import streamlit as st
 from streamlit_cookies_controller import CookieController
 
 st.set_page_config(page_title="HatchWise AI", page_icon="✅", layout="wide")
 
-DB_NAME = "todo_app.db"
+DB_NAME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "todo_app.db")
 SESSION_DAYS = 7
-
-DEMO_USERNAME = "judge_demo"
-DEMO_EMAIL = "judge@hatchwise.ai"
-DEMO_PASSWORD = "Demo1234!"
 
 PRIORITY_BADGES = {
     "High": "🔴 High",
@@ -28,64 +22,30 @@ PRIORITY_BADGES = {
 cookies = CookieController()
 
 
-# --- DATABASE SETUP (SUPABASE POSTGRESQL + SQLITE FALLBACK) ---
-def get_database_url():
-    try:
-        if "DATABASE_URL" in st.secrets:
-            return st.secrets["DATABASE_URL"]
-    except Exception:
-        pass
-    return os.getenv("DATABASE_URL")
-
-
-DATABASE_URL = get_database_url()
-IS_POSTGRES = bool(DATABASE_URL and DATABASE_URL.startswith(("postgres://", "postgresql://")))
-
-
-def adapt_query(sql: str) -> str:
-    return sql.replace("?", "%s") if IS_POSTGRES else sql
-
-
-@contextmanager
+# --- LOCAL DATABASE, AUTHENTICATION & VALIDATION ---
 def get_conn():
-    if IS_POSTGRES:
-        conn = psycopg2.connect(
-            DATABASE_URL,
-            sslmode="require",
-            cursor_factory=psycopg2.extras.RealDictCursor,
-        )
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-    else:
-        conn = sqlite3.connect(DB_NAME, timeout=15.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+    """Open a local SQLite connection with foreign-key enforcement."""
+    conn = sqlite3.connect(DB_NAME, timeout=30.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 30000;")
+    return conn
 
 
-def run_query(conn, sql: str, params: tuple = ()):
-    cur = conn.cursor()
-    cur.execute(adapt_query(sql), params)
-    return cur
-
-
-# --- AUTH & VALIDATION HELPERS ---
 def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+    """Hash a password using bcrypt. Bcrypt accepts at most 72 UTF-8 bytes."""
+    encoded = password.encode("utf-8")
+    if len(encoded) > 72:
+        raise ValueError("Password must be no more than 72 UTF-8 bytes.")
+    return bcrypt.hashpw(encoded, bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    try:
+        encoded = password.encode("utf-8")
+        return len(encoded) <= 72 and bcrypt.checkpw(encoded, password_hash.encode("utf-8"))
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def is_valid_email(email: str) -> bool:
@@ -94,281 +54,86 @@ def is_valid_email(email: str) -> bool:
 
 def is_valid_username(username: str) -> bool:
     return bool(re.match(r"^[a-zA-Z0-9_.-]{3,30}$", username))
+
+
+@st.cache_resource
+def init_db():
+    with get_conn() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                password_hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                expires_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+            CREATE TABLE IF NOT EXISTS lists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_lists_user_id ON lists(user_id);
+            CREATE TABLE IF NOT EXISTS items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                list_id INTEGER NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+                text TEXT NOT NULL,
+                completed INTEGER NOT NULL DEFAULT 0,
+                priority TEXT NOT NULL DEFAULT 'Medium',
+                due_date TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_items_list_id ON items(list_id);
+        """)
 
 
 def create_session(user_id: int) -> str:
     token = str(uuid.uuid4())
     expires_at = (datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)).isoformat()
     with get_conn() as conn:
-        run_query(
-            conn,
-            "INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)",
-            (token, user_id, expires_at),
-        )
-    cookies.set("session_token", token, max_age=SESSION_DAYS * 86400)
-    return token
-
-
-def get_current_user():
-    if "user" in st.session_state and st.session_state.user:
-        return st.session_state.user
-
-    token = cookies.get("session_token")
-    if not token:
-        return None
-
-    with get_conn() as conn:
-        row = run_query(
-            conn,
-            """
-            SELECT u.id, u.username, u.email, s.expires_at
-            FROM sessions s
-            JOIN users u ON s.user_id = u.id
-            WHERE s.token = ?
-            """,
-            (token,),
-        ).fetchone()
-
-        if not row:
-            return None
-
-        exp = datetime.fromisoformat(row["expires_at"])
-        if exp.tzinfo is None:
-            exp = exp.replace(tzinfo=timezone.utc)
-
-        if exp < datetime.now(timezone.utc):
-            run_query(conn, "DELETE FROM sessions WHERE token = ?", (token,))
-            cookies.remove("session_token")
-            return None
-
-        user = {
-            "id": row["id"],
-            "username": row["username"],
-            "email": row["email"] or "",
-        }
-        st.session_state.user = user
-        return user
-
-
-def logout():
-    token = cookies.get("session_token")
-    if token:
-        with get_conn() as conn:
-            run_query(conn, "DELETE FROM sessions WHERE token = ?", (token,))
-        cookies.remove("session_token")
-    st.session_state.clear()
-    st.rerun()
-
-
-# --- INITIALIZE DATABASE & SEED DEMO ACCOUNT ---
-@st.cache_resource
-def init_db():
-    with get_conn() as conn:
-        if IS_POSTGRES:
-            cur = conn.cursor()
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS users (
-                    id SERIAL PRIMARY KEY,
-                    username TEXT UNIQUE NOT NULL,
-                    email TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS sessions (
-                    token TEXT PRIMARY KEY,
-                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    expires_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS lists (
-                    id SERIAL PRIMARY KEY,
-                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                    name TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS items (
-                    id SERIAL PRIMARY KEY,
-                    list_id INTEGER NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
-                    text TEXT NOT NULL,
-                    completed INTEGER DEFAULT 0,
-                    priority TEXT DEFAULT 'Medium',
-                    due_date TEXT
-                );
-            """)
-        else:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE NOT NULL,
-                    email TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS sessions (
-                    token TEXT PRIMARY KEY,
-                    user_id INTEGER NOT NULL,
-                    expires_at TEXT NOT NULL,
-                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-                );
-                CREATE TABLE IF NOT EXISTS lists (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    name TEXT NOT NULL,
-                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-                );
-                CREATE TABLE IF NOT EXISTS items (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    list_id INTEGER NOT NULL,
-                    text TEXT NOT NULL,
-                    completed INTEGER DEFAULT 0,
-                    priority TEXT DEFAULT 'Medium',
-                    due_date TEXT,
-                    FOREIGN KEY (list_id) REFERENCES lists(id) ON DELETE CASCADE
-                );
-            """)
-
-
-def seed_demo_account():
-    demo_password_hash = hash_password(DEMO_PASSWORD)
-
-    with get_conn() as conn:
-        existing = run_query(
-            conn,
-            "SELECT id FROM users WHERE LOWER(email) = ?",
-            (DEMO_EMAIL,),
-        ).fetchone()
-
-        if existing:
-            return
-
-        if IS_POSTGRES:
-            row = run_query(
-                conn,
-                "INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?) RETURNING id",
-                (DEMO_USERNAME, DEMO_EMAIL, demo_password_hash),
-            ).fetchone()
-            user_id = row["id"]
-        else:
-            cur = run_query(
-                conn,
-                "INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)",
-                (DEMO_USERNAME, DEMO_EMAIL, demo_password_hash),
-            )
-            user_id = cur.lastrowid
-
-        today = date.today()
-        yesterday_str = (today - timedelta(days=1)).isoformat()
-        today_str = today.isoformat()
-        next_week_str = (today + timedelta(days=5)).isoformat()
-
-        # List 1: Sabon Gari Hatchery
-        if IS_POSTGRES:
-            l1 = run_query(
-                conn,
-                "INSERT INTO lists (user_id, name) VALUES (?, ?) RETURNING id",
-                (user_id, "Sabon Gari Hatchery"),
-            ).fetchone()["id"]
-        else:
-            l1 = run_query(
-                conn,
-                "INSERT INTO lists (user_id, name) VALUES (?, ?)",
-                (user_id, "Sabon Gari Hatchery"),
-            ).lastrowid
-
-        list1_items = [
-            ("Check backup generator fuel & inverter switchover time", 0, "High", yesterday_str),
-            ("Candle Batch #14 eggs (Day 18 transfer to hatcher)", 0, "High", today_str),
-            ("Log ambient storage room humidity & temperature", 0, "Medium", next_week_str),
-            ("Calibrate digital hygrometer against wet-bulb thermometer", 1, "High", yesterday_str),
-            ("Disinfect setter trays before loading new breeder batch", 1, "Low", None),
-        ]
-        for text, completed, priority, due_date in list1_items:
-            run_query(
-                conn,
-                "INSERT INTO items (list_id, text, completed, priority, due_date) VALUES (?, ?, ?, ?, ?)",
-                (l1, text, completed, priority, due_date),
-            )
-
-        # List 2: Sabon Gari Hatchery - Flock & Feed
-        if IS_POSTGRES:
-            l2 = run_query(
-                conn,
-                "INSERT INTO lists (user_id, name) VALUES (?, ?) RETURNING id",
-                (user_id, "Sabon Gari Hatchery - Flock & Feed"),
-            ).fetchone()["id"]
-        else:
-            l2 = run_query(
-                conn,
-                "INSERT INTO lists (user_id, name) VALUES (?, ?)",
-                (user_id, "Sabon Gari Hatchery - Flock & Feed"),
-            ).lastrowid
-
-        list2_items = [
-            ("Add Vitamin E + Selenium premix to breeder mash", 0, "High", today_str),
-            ("Verify 1:10 rooster-to-hen ratio in Pen B", 0, "Medium", None),
-            ("Inspect borehole water filter & drinker lines", 1, "Medium", yesterday_str),
-        ]
-        for text, completed, priority, due_date in list2_items:
-            run_query(
-                conn,
-                "INSERT INTO items (list_id, text, completed, priority, due_date) VALUES (?, ?, ?, ?, ?)",
-                (l2, text, completed, priority, due_date),
-            )
-
-init_db()
-seed_demo_account()
-# --- AUTH & VALIDATION HELPERS ---
-def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
-
-def is_valid_email(email: str) -> bool:
-    return bool(re.match(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", email))
-
-
-def is_valid_username(username: str) -> bool:
-    return bool(re.match(r"^[a-zA-Z0-9_.-]{3,30}$", username))
-
-
-def create_session(user_id: int) -> str:
-    token = str(uuid.uuid4())
-    expires_at = (datetime.utcnow() + timedelta(days=SESSION_DAYS)).isoformat()
-    with get_conn() as conn:
         conn.execute(
             "INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)",
             (token, user_id, expires_at),
         )
+        conn.commit()
     cookies.set("session_token", token, max_age=SESSION_DAYS * 86400)
     return token
 
 
 def get_current_user():
-    if "user" in st.session_state and st.session_state.user:
-        return st.session_state.user
-
+    # Always validate the persisted token. Do not trust Streamlit session_state
+    # alone, otherwise an open browser tab could outlive the seven-day expiry.
     token = cookies.get("session_token")
     if not token:
+        st.session_state.pop("user", None)
         return None
 
     with get_conn() as conn:
         row = conn.execute(
-            """
-            SELECT u.id, u.username, u.email, s.expires_at
-            FROM sessions s
-            JOIN users u ON s.user_id = u.id
-            WHERE s.token = ?
-            """,
+            """SELECT u.id, u.username, u.email, s.expires_at
+               FROM sessions s JOIN users u ON u.id = s.user_id
+               WHERE s.token = ?""",
             (token,),
         ).fetchone()
-
         if not row:
-            return None
-
-        if datetime.fromisoformat(row["expires_at"]) < datetime.utcnow():
-            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            st.session_state.pop("user", None)
             cookies.remove("session_token")
             return None
 
-        user = {
-            "id": row["id"],
-            "username": row["username"],
-            "email": row["email"] or "",
-        }
+        expires_at = datetime.fromisoformat(row["expires_at"])
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= datetime.now(timezone.utc):
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.commit()
+            st.session_state.pop("user", None)
+            cookies.remove("session_token")
+            return None
+
+        user = {"id": row["id"], "username": row["username"], "email": row["email"] or ""}
         st.session_state.user = user
         return user
 
@@ -378,9 +143,14 @@ def logout():
     if token:
         with get_conn() as conn:
             conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.commit()
         cookies.remove("session_token")
     st.session_state.clear()
     st.rerun()
+
+
+init_db()
+
 # --- UI: AUTHENTICATION PAGE ---
 def render_auth():
     st.title("✅ HatchWise AI")
@@ -406,7 +176,7 @@ def render_auth():
                             (identifier, identifier),
                         ).fetchone()
 
-                    if not user or user["password_hash"] != hash_password(password):
+                    if not user or not verify_password(password, user["password_hash"]):
                         st.error("Invalid email/username or password.")
                     else:
                         create_session(user["id"])
@@ -434,6 +204,8 @@ def render_auth():
                     st.error("Please enter a valid email address (e.g., name@example.com).")
                 elif len(new_pass) < 6:
                     st.error("Password must be at least 6 characters long.")
+                elif len(new_pass.encode("utf-8")) > 72:
+                    st.error("Password must be no more than 72 UTF-8 bytes.")
                 elif new_pass != confirm_pass:
                     st.error("Passwords do not match.")
                 else:
@@ -469,13 +241,13 @@ def render_auth():
                         st.rerun()
 # --- UI: DELETE CONFIRMATION DIALOG ---
 @st.dialog("Confirm List Deletion")
-def confirm_delete_dialog(list_id: int, list_name: str):
+def confirm_delete_dialog(list_id: int, list_name: str, user_id: int):
     st.warning(f"Are you sure you want to delete **{list_name}** and all its items? This cannot be undone.")
     col1, col2 = st.columns(2)
     with col1:
         if st.button("Yes, Delete", type="primary", use_container_width=True):
             with get_conn() as conn:
-                conn.execute("DELETE FROM lists WHERE id = ?", (list_id,))
+                conn.execute("DELETE FROM lists WHERE id = ? AND user_id = ?", (list_id, user_id))
             st.rerun()
     with col2:
         if st.button("Cancel", use_container_width=True):
@@ -562,6 +334,8 @@ def edit_profile_dialog(user: dict):
                     st.error("All password fields are required.")
                 elif len(new_pw) < 6:
                     st.error("New password must be at least 6 characters long.")
+                elif len(new_pw.encode("utf-8")) > 72:
+                    st.error("New password must be no more than 72 UTF-8 bytes.")
                 elif new_pw != confirm_pw:
                     st.error("New passwords do not match.")
                 elif current_pw == new_pw:
@@ -573,7 +347,7 @@ def edit_profile_dialog(user: dict):
                             (user["id"],),
                         ).fetchone()
 
-                        if not row or row["password_hash"] != hash_password(current_pw):
+                        if not row or not verify_password(current_pw, row["password_hash"]):
                             st.error("Current password is incorrect.")
                         else:
                             conn.execute(
@@ -618,7 +392,7 @@ def edit_profile_dialog(user: dict):
                             (user["id"],),
                         ).fetchone()
 
-                        if not row or row["password_hash"] != hash_password(confirm_pw_del):
+                        if not row or not verify_password(confirm_pw_del, row["password_hash"]):
                             st.error("Incorrect password. Account was not deleted.")
                         else:
                             conn.execute("DELETE FROM users WHERE id = ?", (user["id"],))
@@ -699,11 +473,11 @@ def render_dashboard(user: dict):
     cols = st.columns(2)
     for idx, lst in enumerate(lists):
         with cols[idx % 2]:
-            render_list_card(lst, priority_filter, due_filter, status_filter, today_str)
+            render_list_card(lst, priority_filter, due_filter, status_filter, today_str, user["id"])
 
 
 # --- HELPER: SINGLE LIST CARD ---
-def render_list_card(lst, priority_filter, due_filter, status_filter, today_str: str):
+def render_list_card(lst, priority_filter, due_filter, status_filter, today_str: str, user_id: int):
     list_id = lst["id"]
     with st.container(border=True):
         top_col1, top_col2, top_col3 = st.columns([6, 1, 1])
@@ -717,7 +491,7 @@ def render_list_card(lst, priority_filter, due_filter, status_filter, today_str:
                 )
         with top_col3:
             if st.button("🗑️", key=f"del_btn_{list_id}", help="Delete list"):
-                confirm_delete_dialog(list_id, lst["name"])
+                confirm_delete_dialog(list_id, lst["name"], user_id)
 
         if st.session_state.get(f"renaming_{list_id}", False):
             with st.form(f"rename_form_{list_id}"):
@@ -728,8 +502,8 @@ def render_list_card(lst, priority_filter, due_filter, status_filter, today_str:
                         if new_name:
                             with get_conn() as conn:
                                 conn.execute(
-                                    "UPDATE lists SET name = ? WHERE id = ?",
-                                    (new_name, list_id),
+                                    "UPDATE lists SET name = ? WHERE id = ? AND user_id = ?",
+                                    (new_name, list_id, user_id),
                                 )
                             st.session_state[f"renaming_{list_id}"] = False
                             st.rerun()
@@ -771,20 +545,21 @@ def render_list_card(lst, priority_filter, due_filter, status_filter, today_str:
                             conn.execute(
                                 """
                                 INSERT INTO items (list_id, text, completed, priority, due_date)
-                                VALUES (?, ?, 0, ?, ?)
+                                SELECT id, ?, 0, ?, ? FROM lists WHERE id = ? AND user_id = ?
                                 """,
-                                (list_id, item_text, item_priority, due_val),
+                                (item_text, item_priority, due_val, list_id, user_id),
                             )
                         st.rerun()
 
         with get_conn() as conn:
             items = conn.execute(
                 """
-                SELECT id, text, completed,
-                       COALESCE(priority, 'Medium') AS priority,
-                       due_date
-                FROM items
-                WHERE list_id = ?
+                SELECT i.id, i.text, i.completed,
+                       COALESCE(i.priority, 'Medium') AS priority,
+                       i.due_date
+                FROM items i
+                JOIN lists l ON l.id = i.list_id
+                WHERE i.list_id = ? AND l.user_id = ?
                 ORDER BY
                     completed ASC,
                     CASE COALESCE(priority, 'Medium')
@@ -796,7 +571,7 @@ def render_list_card(lst, priority_filter, due_filter, status_filter, today_str:
                     due_date ASC,
                     id DESC
                 """,
-                (list_id,),
+                (list_id, user_id),
             ).fetchall()
 
         filtered_items = []
@@ -824,10 +599,10 @@ def render_list_card(lst, priority_filter, due_filter, status_filter, today_str:
             st.caption("No tasks in this list match your active filters.")
 
         for item in filtered_items:
-            render_item_row(item, today_str)
+            render_item_row(item, today_str, user_id, list_id)
 
 # --- HELPER: SINGLE TASK ROW ---
-def render_item_row(item, today_str: str):
+def render_item_row(item, today_str: str, user_id: int, list_id: int):
     item_id = item["id"]
     is_editing = st.session_state.get(f"editing_item_{item_id}", False)
 
@@ -859,8 +634,8 @@ def render_item_row(item, today_str: str):
                         new_due_val = edited_due.isoformat() if edited_due else None
                         with get_conn() as conn:
                             conn.execute(
-                                "UPDATE items SET text = ?, priority = ?, due_date = ? WHERE id = ?",
-                                (edited_text, edited_priority, new_due_val, item_id),
+                                "UPDATE items SET text = ?, priority = ?, due_date = ? WHERE id = ? AND list_id IN (SELECT id FROM lists WHERE user_id = ?)",
+                                (edited_text, edited_priority, new_due_val, item_id, user_id),
                             )
                         st.session_state[f"editing_item_{item_id}"] = False
                         st.rerun()
@@ -876,8 +651,8 @@ def render_item_row(item, today_str: str):
             if checked != bool(item["completed"]):
                 with get_conn() as conn:
                     conn.execute(
-                        "UPDATE items SET completed = ? WHERE id = ?",
-                        (int(checked), item_id),
+                        "UPDATE items SET completed = ? WHERE id = ? AND list_id IN (SELECT id FROM lists WHERE user_id = ?)",
+                        (int(checked), item_id, user_id),
                     )
                 st.rerun()
 
@@ -900,11 +675,19 @@ def render_item_row(item, today_str: str):
         with ic3:
             if st.button("✕", key=f"del_item_btn_{item_id}", help="Delete item"):
                 with get_conn() as conn:
-                    conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+                    conn.execute("DELETE FROM items WHERE id = ? AND list_id IN (SELECT id FROM lists WHERE user_id = ?)", (item_id, user_id))
                 st.rerun()
 
 
 # --- APP ENTRYPOINT ---
+# CookieController has no ready() method. Calling getAll() mounts the browser
+# component and returns None on its initial, not-yet-hydrated render. Stop that
+# render so Streamlit can rerun once the browser has supplied the cookie data.
+# This prevents a temporary empty cookie read from being treated as logout.
+cookie_state = cookies.getAll()
+if cookie_state is None:
+    st.stop()
+
 current_user = get_current_user()
 if current_user:
     render_dashboard(current_user)
