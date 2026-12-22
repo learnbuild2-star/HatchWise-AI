@@ -162,6 +162,8 @@ def seed_demo_account():
                 "INSERT INTO items (list_id, text, completed, priority, due_date) VALUES (?, ?, ?, ?, ?)",
                 (l2, text, completed, priority, due_date),
             )
+init_db()
+seed_demo_account()
 
 # --- AUTH & VALIDATION HELPERS ---
 def hash_password(password: str) -> str:
