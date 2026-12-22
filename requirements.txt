@@ -1,7 +1,6 @@
 streamlit
 sqlalchemy
-psycopg2-binary
+pg8000
 bcrypt==4.0.1
 python-dotenv
-streamlit
 streamlit-cookies-controller
